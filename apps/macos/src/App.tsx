@@ -39,9 +39,7 @@ type ProjectSummary = {
   latest?: Session;
   sessionCount: number;
 };
-type PendingAfterSwitch =
-  | { kind: "project"; app: string; profile: string; cwd: string }
-  | { kind: "session"; app: string; profile: string; resumeId: string };
+type AfterSwitch = { kind: "project"; cwd: string } | { kind: "session"; resumeId: string };
 
 const EMPTY_SNAPSHOT: Snapshot = {
   apps: [], workspaces: [], activity: [], needs_setup: false,
@@ -330,6 +328,9 @@ function failureMessage(error: unknown, fallback: string): string {
 
 function localizedFailureMessage(error: unknown, t: Translate, fallback: string): string {
   if (error instanceof ApiError) {
+    if (error.code === "MIX_CONFLICT" && typeof error.details.expected_profile === "string") {
+      return t("projectAccountMismatch");
+    }
     const keys: Record<string, CopyKey> = {
       MIX_VALIDATION_ERROR: "invalidOperationError",
       MIX_REQUEST_INVALID: "invalidOperationError",
@@ -382,7 +383,7 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<Snapshot>(EMPTY_SNAPSHOT);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(false);
-  const [sessionsHasMore, setSessionsHasMore] = useState(false);
+  const [nextSessionOffset, setNextSessionOffset] = useState<number | null>(null);
   const [sessionQuery, setSessionQuery] = useState("");
   const [sessionClient, setSessionClient] = useState("all");
   const [sessionRecovery, setSessionRecovery] = useState("all");
@@ -404,7 +405,6 @@ export default function App() {
   const [updateResult, setUpdateResult] = useState<UpdateResult>("never");
   const [trayListening, setTrayListening] = useState(false);
   const initialRouteResolved = useRef(false);
-  const pendingAfterSwitch = useRef<PendingAfterSwitch | null>(null);
   const loadGeneration = useRef(0);
   const sessionLoadGeneration = useRef(0);
   const enrollmentInFlight = useRef(false);
@@ -491,7 +491,7 @@ export default function App() {
         const seen = new Set(current.map((session) => `${session.state_dir}\0${session.app}\0${session.id}`));
         return [...current, ...nextSessions.filter((session) => !seen.has(`${session.state_dir}\0${session.app}\0${session.id}`))];
       });
-      setSessionsHasMore(fetchedSessions.length > limit);
+      setNextSessionOffset(fetchedSessions.length > limit ? offset + nextSessions.length : null);
     } catch (error) {
       if (generation !== sessionLoadGeneration.current) return;
       if (sessionContext.current.view === "sessions") notify(localizedFailureMessage(error, t, t("unknownError")), "error");
@@ -507,11 +507,11 @@ export default function App() {
       const rows = await request<Session[]>("/api/sessions?projects=true");
       if (generation !== sessionLoadGeneration.current) return;
       setSessions(rows);
-      setSessionsHasMore(false);
+      setNextSessionOffset(null);
     } catch (error) {
       if (generation !== sessionLoadGeneration.current) return;
       setSessions([]);
-      setSessionsHasMore(false);
+      setNextSessionOffset(null);
       if (sessionContext.current.view === "workspaces") {
         notify(localizedFailureMessage(error, t, t("unknownError")), "error");
       }
@@ -550,7 +550,7 @@ export default function App() {
     // previous query as if they belonged to the new one.
     sessionLoadGeneration.current += 1;
     setSessions([]);
-    setSessionsHasMore(false);
+    setNextSessionOffset(null);
     const timer = window.setTimeout(
       () => void loadSessions(200, { query: sessionQuery, adapter: sessionClient, recovery: sessionRecovery }),
       sessionQuery.trim() ? 250 : 0,
@@ -677,10 +677,7 @@ export default function App() {
       }
       if (event.key === "Escape") {
         setPalette(false);
-        if (!busy) {
-          pendingAfterSwitch.current = null;
-          setDialog(null);
-        }
+        if (!busy) setDialog(null);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -690,8 +687,7 @@ export default function App() {
   async function runProject(project: ProjectSummary, appName: string, profileName: string) {
     const app = snapshot.apps.find((item) => item.name === appName);
     if (app && isAccountClient(app) && profileName !== app.active) {
-      pendingAfterSwitch.current = { kind: "project", app: appName, profile: profileName, cwd: project.path };
-      await switchAccount(appName, profileName);
+      await switchAccount(appName, profileName, { kind: "project", cwd: project.path });
       return;
     }
     setBusy(true);
@@ -706,6 +702,7 @@ export default function App() {
       await load(true);
       notify(t(opensDesktop ? "projectOpenedInClient" : "runLaunched"));
     } catch (error) {
+      if (error instanceof ApiError && error.code === "MIX_CONFLICT") await load(true);
       notify(localizedFailureMessage(error, t, t("unknownError")), "error");
     } finally {
       setBusy(false);
@@ -720,13 +717,7 @@ export default function App() {
       .sort((left, right) => right.path.length - left.path.length)[0];
     const boundProfile = session.profile ? undefined : workspace?.bindings[session.app];
     if (boundProfile && app?.active !== boundProfile) {
-      pendingAfterSwitch.current = {
-        kind: "session",
-        app: session.app,
-        profile: boundProfile,
-        resumeId: session.resume_id,
-      };
-      await switchAccount(session.app, boundProfile);
+      await switchAccount(session.app, boundProfile, { kind: "session", resumeId: session.resume_id });
       return;
     }
     setBusy(true);
@@ -737,6 +728,7 @@ export default function App() {
       });
       notify(t("sessionResumeLaunched"));
     } catch (error) {
+      if (error instanceof ApiError && error.code === "MIX_CONFLICT") await load(true);
       notify(localizedFailureMessage(error, t, t("unknownError")), "error");
     } finally {
       setBusy(false);
@@ -879,16 +871,15 @@ export default function App() {
     const selectedApp = snapshot.apps.find((item) => item.name === app);
     const selectedProfile = selectedApp?.profiles.find((item) => item.name === profile);
     const removingAccount = Boolean(isAccountClient(selectedApp) && selectedProfile?.managed_account);
-    let replacementApplied = false;
+    let replacement: OperationResult | undefined;
     setBusy(true);
     try {
       if (replacementProfile) {
-        await request("/api/switch", {
+        replacement = await request<OperationResult>("/api/switch", {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ app, profile: replacementProfile }),
         });
-        replacementApplied = true;
       }
       const result = await request<OperationResult>("/api/profiles", {
         method: "DELETE",
@@ -897,15 +888,16 @@ export default function App() {
       });
       setDialog(null);
       await load(true);
-      const completedWithWarning = Boolean(result.warnings?.length);
+      const removalWarning = Boolean(result.warnings?.length);
+      const switchWarning = replacement?.warning;
       notify(
-        t(completedWithWarning
+        t(removalWarning
           ? removingAccount ? "accountRemovedWithWarning" : "environmentRemovedWithWarning"
-          : removingAccount ? "accountRemoved" : "environmentRemoved"),
-        completedWithWarning ? "warning" : "success",
+          : removingAccount ? "accountRemoved" : "environmentRemoved") + (switchWarning ? ` · ${t("replacementSwitchWarning")}` : ""),
+        removalWarning || switchWarning ? "warning" : "success",
       );
     } catch (error) {
-      if (replacementApplied) {
+      if (replacement) {
         await load(true).catch(() => undefined);
         notify(t("replacementAppliedRemovalFailed"), "error");
       } else {
@@ -956,11 +948,9 @@ export default function App() {
     }
   }
 
-  async function switchAccount(app: string, profile: string) {
+  async function switchAccount(app: string, profile: string, pending?: AfterSwitch) {
     if (switchInFlight.current) return;
     switchInFlight.current = true;
-    const pending = pendingAfterSwitch.current;
-    pendingAfterSwitch.current = null;
     setSwitchingTarget(`${app}/${profile}`);
     setBusy(true);
     try {
@@ -976,12 +966,12 @@ export default function App() {
       }
       setDialog(null);
       await load(true);
-      if (pending?.kind === "project" && pending.app === app && pending.profile === profile) {
+      if (pending?.kind === "project") {
         try {
           await request("/api/native/open", {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ app: pending.app, cwd: pending.cwd }),
+            body: JSON.stringify({ app, cwd: pending.cwd }),
           });
           notify(result.warning ? `${t("projectOpenedInClient")} · ${t("operationCompletedWithWarning")}` : t("projectOpenedInClient"), result.warning ? "warning" : "success");
         } catch (error) {
@@ -990,12 +980,12 @@ export default function App() {
         }
         return;
       }
-      if (pending?.kind === "session" && pending.app === app && pending.profile === profile) {
+      if (pending?.kind === "session") {
         try {
           await request("/api/sessions/resume", {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ app: pending.app, resume_id: pending.resumeId }),
+            body: JSON.stringify({ app, resume_id: pending.resumeId }),
           });
           notify(result.warning ? `${t("sessionResumeLaunched")} · ${t("operationCompletedWithWarning")}` : t("sessionResumeLaunched"), result.warning ? "warning" : "success");
         } catch (error) {
@@ -1013,21 +1003,22 @@ export default function App() {
           : t("switchCompleted");
       notify(warning ? `${completed} · ${t("operationCompletedWithWarning")}` : completed, warning ? "warning" : "success");
     } catch (error) {
-        const summary = localizedFailureMessage(error, t, t("unknownError"));
-        const restoredProfile = error instanceof ApiError && error.code === "MIX_SWITCH_ROLLED_BACK"
-          ? error.details.from_profile
-          : undefined;
-        const restored = typeof restoredProfile === "string"
-          ? snapshot.apps
-            .find((item) => item.name === app)
-            ?.profiles.find((item) => item.name === restoredProfile)
-          : undefined;
-        notify(
-          restored
-            ? t("switchRolledBackToProfile", { summary, profile: profileDisplayLabel(restored) })
-            : summary,
-          "error",
-        );
+      await load(true);
+      const summary = localizedFailureMessage(error, t, t("unknownError"));
+      const restoredProfile = error instanceof ApiError && error.code === "MIX_SWITCH_ROLLED_BACK"
+        ? error.details.from_profile
+        : undefined;
+      const restored = typeof restoredProfile === "string"
+        ? snapshot.apps
+          .find((item) => item.name === app)
+          ?.profiles.find((item) => item.name === restoredProfile)
+        : undefined;
+      notify(
+        restored
+          ? t("switchRolledBackToProfile", { summary, profile: profileDisplayLabel(restored) })
+          : summary,
+        "error",
+      );
     } finally {
       switchInFlight.current = false;
       setSwitchingTarget(null);
@@ -1176,7 +1167,7 @@ export default function App() {
             query={sessionQuery}
             client={sessionClient}
             recovery={sessionRecovery}
-            hasMore={sessionsHasMore}
+            hasMore={nextSessionOffset !== null}
             loading={sessionsLoading}
             busy={clientActionsBlocked}
             clients={snapshot.apps}
@@ -1186,7 +1177,7 @@ export default function App() {
             onQuery={setSessionQuery}
             onClient={setSessionClient}
             onRecovery={setSessionRecovery}
-            onLoadMore={() => loadSessions(200, { offset: sessions.length, append: true, query: sessionQuery, adapter: sessionClient, recovery: sessionRecovery })}
+            onLoadMore={() => loadSessions(200, { offset: nextSessionOffset ?? 0, append: true, query: sessionQuery, adapter: sessionClient, recovery: sessionRecovery })}
           />}
           {view === "activity" && <ActivityView
             t={t}
@@ -1422,8 +1413,19 @@ function ActivityView({ t, language, activity, clients, busy, onSwitchBack }: { 
   return <div className="page"><PageHeader eyebrow={t("activity")} title={t("activityTitle")} detail={t("activityDetail")}/>
     <div className="timeline">{activity.map((item) => {
       const client = clients.find((candidate) => candidate.name === item.app);
-      const canSwitchBack = item.kind === "switch" && Boolean(item.from_profile) && client?.active !== item.from_profile && client?.profiles.some((profile) => profile.name === item.from_profile);
-      return <article className="timeline-item" key={item.id || `${item.kind}/${item.at}`}><div className={`timeline-icon ${item.kind}`}><Icon name={item.kind === "run" ? "play" : item.kind === "switch" ? "layers" : "activity"}/></div><div className="timeline-card"><div className="timeline-head"><div><h3>{activityLabel(item.kind, t)}</h3><p>{[item.app, item.from_profile && item.to_profile ? `${item.from_profile} → ${item.to_profile}` : item.profile, compactPath(item.workspace)].filter(Boolean).join(" · ")}</p></div><time>{formatTimestamp(item.at, language)}</time></div><div className="timeline-tags">{item.backup && <span><Icon name="shield"/>{t("backupCreated")}</span>}{item.files && <span><Icon name="layers"/>{item.files.length} {t("files")}</span>}</div>{canSwitchBack && <button className="button secondary small" disabled={busy} onClick={() => onSwitchBack(item)}><Icon name="refresh"/>{t("switchBack")}</button>}</div></article>;
+      const previous = client?.profiles.find((profile) => profile.id === item.from_profile_id);
+      const canSwitchBack = item.kind === "switch" && previous && client?.active !== previous.name;
+      return <article className="timeline-item" key={item.id || `${item.kind}/${item.at}`}>
+        <div className={`timeline-icon ${item.kind}`}><Icon name={item.kind === "run" ? "play" : item.kind === "switch" ? "layers" : "activity"}/></div>
+        <div className="timeline-card">
+          <div className="timeline-head">
+            <div><h3>{activityLabel(item.kind, t)}</h3><p>{[item.app, item.from_profile && item.to_profile ? `${item.from_profile} → ${item.to_profile}` : item.profile, compactPath(item.workspace)].filter(Boolean).join(" · ")}</p></div>
+            <time>{formatTimestamp(item.at, language)}</time>
+          </div>
+          {item.files && <div className="timeline-tags"><span><Icon name="layers"/>{item.files.length} {t("files")}</span></div>}
+          {canSwitchBack && <button className="button secondary small" disabled={busy} onClick={() => onSwitchBack(item)}><Icon name="refresh"/>{t("switchBack")}</button>}
+        </div>
+      </article>;
     })}</div>
     {!activity.length && <EmptyState icon="activity" title={t("noActivityTitle")} detail={t("noActivityDetail")}/>}
   </div>;

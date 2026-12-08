@@ -211,6 +211,7 @@ not hidden with blanket ignore rules. In the current lockfile, the GTK3,
 Five unmaintained `unic-*` crates do enter both macOS graphs through Tauri's
 `tauri-utils -> urlpattern` chain; they have no known vulnerability, but remain
 an upstream maintenance risk. Do not add a local fork merely to silence that
-warning. Re-evaluate the exact target graph on every Tauri or lockfile update,
+warning. Mix also uses the unmaintained `chrono` crate for timestamps.
+Re-evaluate the exact target graph on every Tauri or lockfile update,
 and remove the chain as soon as the maintained upstream dependency permits it.
 Any known exploitable vulnerability in a shipped target blocks the release.

@@ -5,10 +5,6 @@ SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 APP_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 PROJECT_DIR=$(CDPATH='' cd -- "$APP_DIR/../.." && pwd)
 TARGET_DIR=${CARGO_TARGET_DIR:-/tmp/mix-target}
-case "$TARGET_DIR" in
-  /*) ;;
-  *) echo "CARGO_TARGET_DIR must be an absolute path" >&2; exit 3 ;;
-esac
 LOCAL_OUTPUT_ROOT=${MIX_LOCAL_OUTPUT_ROOT:-$PROJECT_DIR/.build}
 case "$LOCAL_OUTPUT_ROOT" in
   /*) ;;
@@ -21,8 +17,8 @@ fi
 mkdir -p "$LOCAL_OUTPUT_ROOT"
 LOCAL_OUTPUT_ROOT=$(CDPATH='' cd -- "$LOCAL_OUTPUT_ROOT" && pwd)
 export CARGO_TARGET_DIR="$TARGET_DIR"
-mkdir -p "$TARGET_DIR"
-touch "$TARGET_DIR/.mix-target-owned"
+. "$PROJECT_DIR/scripts/toolchain-env.sh"
+prepare_mix_target "$TARGET_DIR"
 AVAILABLE_KIB=$(df -Pk "$TARGET_DIR" | awk 'END { print $4 }')
 MINIMUM_KIB=4194304
 case "$AVAILABLE_KIB" in
@@ -32,7 +28,6 @@ if [ "$AVAILABLE_KIB" -lt "$MINIMUM_KIB" ]; then
   echo "desktop release build requires at least 4 GiB free in $TARGET_DIR" >&2
   exit 2
 fi
-. "$PROJECT_DIR/scripts/toolchain-env.sh"
 RUSTUP_DIR="$MIX_RUSTUP_HOME"
 CARGO_DIR="$MIX_CARGO_HOME"
 RUST_VERSION=${MIX_RUST_TOOLCHAIN:-1.98.0}

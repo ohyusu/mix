@@ -18,3 +18,22 @@ MIX_RUSTUP_HOME="$MIX_TOOL_ROOT/rustup"
 MIX_CARGO_HOME="$MIX_TOOL_ROOT/cargo"
 
 export MIX_TOOL_ROOT MIX_RUSTUP_HOME MIX_CARGO_HOME
+
+# Only a directory created by Mix can be claimed for recursive cleanup.
+prepare_mix_target() {
+  case "$1" in
+    /*) ;;
+    *) echo "Cargo target directory must be an absolute path" >&2; return 3 ;;
+  esac
+  if [ -L "$1" ]; then
+    echo "Cargo target directory must not be a symbolic link" >&2
+    return 3
+  fi
+  if [ -d "$1" ]; then return 0; fi
+  mkdir -p "$(dirname -- "$1")"
+  if mkdir "$1" 2>/dev/null; then
+    touch "$1/.mix-target-owned"
+  else
+    [ -d "$1" ] && [ ! -L "$1" ]
+  fi
+}

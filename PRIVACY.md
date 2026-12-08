@@ -1,6 +1,6 @@
 # Mix Privacy / 隐私说明
 
-Effective date / 生效日期：2026-11-16
+Effective date / 生效日期：2026-12-08
 
 ## English
 
@@ -10,7 +10,7 @@ Mix processes the paths, client configuration, account labels, workspace binding
 
 Mix can launch Codex and Claude Code. Those clients have their own network behavior and privacy terms; Mix does not control them. macOS, package registries, GitHub, and Apple notarization may also process data when the user downloads, builds, or verifies the software.
 
-Codex owns its project grouping, desktop preferences, and native history. Mix does not read, back up, or rewrite Codex desktop project state. Account switching keeps native session files in place and only updates the client metadata required to pair the selected account with its Provider route.
+Codex owns its project grouping, desktop preferences, and native history. Mix does not read, back up, or rewrite Codex desktop project state. Account switching keeps native session files in place and updates Provider routing metadata and, for official Astra accounts, a rejected `none` effort in the native thread index. For recovery, each changed index temporarily stores the affected thread IDs, previous Provider values, and which efforts were repaired. Mix removes these records when the switch or recovery finishes.
 
 When switching to a different Codex OAuth account, Mix selects the newest matching credential saved in Mix or currently held by Codex. If its access token expires more than five minutes later, Mix reuses it without an authentication request. Otherwise, including when expiry is unknown, Mix sends its refresh token to the official OpenAI authentication endpoint. If the token is rejected, Mix may validate another distinct credential for the same account through that endpoint. Credentials never go to Mix servers or unrelated Providers.
 
@@ -32,7 +32,7 @@ Mix 仅处理用户主动使用功能所需的客户端路径、配置、账号�
 
 Mix 可以启动 Codex 和 Claude Code；这些客户端有各自的联网行为和隐私条款，不受 Mix 控制。用户下载、构建或验证软件时，macOS、包仓库、GitHub 和 Apple 公证服务也可能处理相关数据。
 
-Codex 负责项目分组、桌面偏好和原生历史。Mix 不读取、备份或改写 Codex 桌面项目状态。切换账号会保留原生会话文件，只更新将目标账号与其 Provider 路由配对所必需的客户端元数据。
+Codex 负责项目分组、桌面偏好和原生历史。Mix 不读取、备份或改写 Codex 桌面项目状态。切换账号会保留原生会话文件，按需更新 Provider 路由元数据，并在切到官方 Astra 账号时修复原生会话索引中被拒绝的 `none` 推理档位。为了支持回滚，发生修改的索引会临时记录受影响的会话 ID、先前的 Provider，以及哪些档位经过修复。切换或恢复完成后，Mix 会清理这些记录。
 
 切换到不同的 Codex OAuth 账号时，Mix 先从 Mix 保存的凭证或 Codex 当前持有的凭证中选择同账号的最新凭证。访问令牌距离到期超过 5 分钟时直接使用，不发起认证请求；临近到期或无法判断有效期时，才向 OpenAI 官方认证端点发送刷新令牌。令牌被拒绝后，Mix 可以通过该端点验证同账号的另一份不同凭证。凭证不会发送至 Mix 服务器或其他 Provider。
 

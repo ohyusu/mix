@@ -136,7 +136,8 @@ impl ProcessController {
         let kill_deadline = Instant::now() + Duration::from_secs(2);
         quiet_since = None;
         while Instant::now() < kill_deadline {
-            if self.matching_pids()?.is_empty() {
+            let running = self.matching_pids()?;
+            if running.is_empty() {
                 let quiet_since = quiet_since.get_or_insert_with(Instant::now);
                 if quiet_since.elapsed() >= Duration::from_millis(STOP_QUIET_MILLIS) {
                     stopped.sort_unstable();
@@ -145,6 +146,12 @@ impl ProcessController {
                 }
             } else {
                 quiet_since = None;
+                for pid in running {
+                    terminate_if_matching(pid, &expected, &self.process_roots, true)?;
+                    if !stopped.contains(&pid) {
+                        stopped.push(pid);
+                    }
+                }
             }
             thread::sleep(Duration::from_millis(50));
         }

@@ -17,7 +17,7 @@ not a paid support SLA.
 
 ## Scope
 
-Security-sensitive surfaces include private credential files, local API authentication, process matching and termination, filesystem projection, backup/rollback, native-session discovery, runtime credential projection, Tauri startup, update signing, and release provenance. Mix never uses a client database as its own history store. During a verified Codex official/custom Provider transition, it may journal and update only the recognized `threads.model_provider` field in Codex's native index; it does not modify Claude indexes or conversation bodies. Mix reads a bounded amount of native-session metadata and transcript text to identify sessions and derive titles, but never uploads that content.
+Security-sensitive surfaces include private credential files, local API authentication, process matching and termination, filesystem projection, backup/rollback, native-session discovery, runtime credential projection, Tauri startup, update signing, and release provenance. Mix never uses a client database as its own history store. During a verified Codex official/custom Provider transition, it may journal and update the recognized Provider metadata in Codex's native index and rollout headers. For official Astra accounts it also repairs rejected `none` reasoning effort in the index; it does not modify Claude indexes or conversation bodies. Mix reads a bounded amount of native-session metadata and transcript text to identify sessions and derive titles, but never uploads that content.
 
 Only the latest tagged release receives security fixes during the 0.x period. Ad-hoc local builds are development artifacts; public releases must pass Developer ID signing, notarization, stapling, checksum, and provenance gates.
 

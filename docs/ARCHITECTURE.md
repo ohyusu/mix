@@ -42,11 +42,9 @@ configuration is staged in the transaction backup directory before the live file
 changes, as are other target configuration files. A prepared transaction does
 not reread mutable profile files during application. Journals reject overlapping
 file, credential, and token mutations before any live state changes.
-Model reasoning effort remains shared with the live Codex configuration. Account
-overlays never project it, and materialization maps an unsupported GPT-6.2 value
-to `medium` before the client reads the file. This applies to official and
-custom Provider routes because the service endpoint, rather than the local model
-cache, determines the accepted values.
+The account overlay keeps the model and its configured reasoning effort together.
+When the target has no effort setting, Mix leaves it unset for Codex to resolve.
+Mix does not translate effort names or overwrite a chat's explicit turn settings.
 This follows Codex's documented base-plus-overlay configuration model while
 avoiding a hidden dependency on a CLI-only `--profile` selector.
 Account capture and switch validation reject recognized literal
@@ -58,32 +56,23 @@ Claude `settings.json` is revalidated immediately before every profile launch
 or runtime resume, not only when it is first imported. A later file change
 cannot bypass the adapter's path and sensitive-setting policy.
 
-Codex `sessions`, `archived_sessions`, rollout bodies, and private indexes are
-never moved, imported, or exported. Claude native project history follows the
-same ownership rule. For a Codex official/custom Provider transition, the Codex
-adapter creates a consistent staged copy of each native index and may update
-only `threads.model_provider` plus the first
-`session_meta.model_provider` value in referenced rollouts, with a durable
-journal and rollback. This is a client-compatibility projection, not a
-Mix-owned history store; conversation bodies remain byte-stable. Routine
-catalog discovery remains bounded and read-only, and resume invokes the
-client's documented command. A missing or pruned rollout referenced by the
-native index is skipped during the Provider projection; it remains visible as
-an unrecoverable native session and must not prevent an account switch. A
-missing, corrupt, or unsupported `state_5.sqlite` is likewise left untouched;
-only a recognized index with `threads.model_provider` is projected. A Codex
-desktop account switch launches the app and waits for the declared process
-identity before verifying the stable target projection. If both system-wide and
-per-user ChatGPT apps are installed,
-Mix stops both copies that share the native Codex home, restarts the copy that was
-running, and addresses that exact app path for launch and activation. The
-first post-switch request therefore cannot inherit an old thread's Provider
-route. Provider route and credential are one
-profile projection: Mix never writes either half while the managed desktop
-process is still running. Existing thread metadata is rebound to the selected
-Provider only when Codex requires the official/custom bucket transition;
-continuing one from Mix also supplies the selected Provider explicitly to the
-official resume operation.
+Codex and Claude retain their native sessions. During a Codex account switch,
+Mix uses a SQLite write transaction on each affected thread index. It updates
+the Provider by native thread ID. For an official `gpt-6.2-astra` account it
+also repairs a stored `none` effort using the target account's effort or the
+native default. The same transaction records the affected IDs and previous
+routing values in a switch-specific undo table. Recovery can identify a
+committed change after a crash. It restores only the fields that still match
+the applied values and preserves newer threads, edits and deletions. Finalizing
+the switch removes the undo table. SQLite manages the database and its WAL.
+
+Mix skips missing or unrecognized indexes. A recognized index requiring an
+update must expose a stable text thread primary key. Mix merges the paths in these indexes with native rollout files in
+`sessions` and `archived_sessions`, including chats awaiting indexing. A
+Provider change can update their first session metadata record. Conversation
+bytes and file locations are preserved. Missing rollouts are skipped. The app verifies
+the target account, Provider and native index after launch. Session discovery
+reads local client data and resume uses the native client command.
 
 The native-history adapter bundles a pinned, patched SQLite engine. Users do
 not install SQLite or run a database service; Mix still stores its own state
@@ -149,8 +138,11 @@ every running desktop process whose executable identity is explicitly declared
 by that client's adapter, synchronizes the final live Codex credential, and only
 then creates a backup and durable prepared journal. Independent terminal agents
 are not enumerated or terminated because Mix cannot safely reconstruct their
-invocations; this concurrency boundary remains part of real-account release
-acceptance. The transaction projects the target state, verifies the
+invocations. On macOS, switching and recovery check whether another process
+holds an affected transcript open. Finish active writes to those transcripts
+before switching. The open-file check cannot reserve a transcript against a
+process opening it later. SQLite coordinates concurrent access to thread indexes.
+The transaction projects the target state, verifies the
 identity, persists the new active account, durably marks the transaction
 committed, and finally removes temporary backup material. A restored or
 committed journal can only finish cleanup; it can never apply rollback twice.
@@ -183,8 +175,9 @@ remain in place.
 A runtime session carries a validated Mix marker and resumes with the same
 profile credential re-projected from the vault. A live native session normally
 has no provable account owner. When its working directory matches a registered
-project binding, Core requires that bound profile to be active before resume;
-otherwise it fails closed. An unbound live session resumes with the current
+project binding, Core checks the observed account before opening the project or
+resuming a native session. A conflicting binding or an external account change
+blocks the launch. An unbound live session resumes with the current
 account and the UI states that attribution explicitly. Native Claude resume
 also receives the project-bound environment, or the active environment when no
 project binding exists, so API keys and gateway variables are not silently

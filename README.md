@@ -20,9 +20,10 @@ All three use the same Rust Core and the same local state.
 | Discover native sessions | Yes | Yes |
 | Resume through the native CLI | Yes | Yes |
 
-Claude authentication may be stored outside `CLAUDE_CONFIG_DIR`, so Mix does
-not present Claude environments as fully isolated OAuth accounts. The interface
-states this boundary instead of promising unsupported switching.
+Choosing a Claude environment sets the default for launches from Mix. Each
+project runtime has its own `CLAUDE_CONFIG_DIR`. Claude Code manages sign-in
+for that directory, including the corresponding macOS Keychain entry.
+[Claude Code authentication](https://code.claude.com/docs/en/authentication)
 
 ## Install on macOS
 
@@ -30,7 +31,7 @@ Mix targets macOS 13 or later on Apple Silicon and Intel Macs. There is no
 public binary release yet; use the source-build instructions below. Passing
 CI or a local ad-hoc signature is not evidence of completed release acceptance.
 
-When a release is available on the [Releases page](https://github.com/yusu1210/mix/releases),
+When a release is available on the [Releases page](https://github.com/ohyusu/mix/releases),
 download the architecture-matched DMG, open it, and drag `mix.app` to
 Applications. Public releases must be Developer ID signed, notarized, and
 accompanied by `SHA256SUMS` and SBOM files.
@@ -82,8 +83,9 @@ not delete native history or repeatedly retry while work is running.
 
 The switch is validated, journaled, verified, and rolled back on failure.
 Existing session bodies, IDs, and locations stay in their native Codex
-directories. A Provider transition may update only the minimal Provider
-metadata required by Codex, inside the same recoverable transaction.
+directories. The same transaction updates Provider metadata when needed.
+On official Astra accounts it also repairs a saved chat's rejected `none`
+reasoning effort using the target account's configured choice.
 
 Codex owns its project catalog and conversation grouping. Mix leaves desktop
 state and preferences untouched and does not keep a second project registry.

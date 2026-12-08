@@ -19,8 +19,9 @@ Rust Core 和本机数据。
 | 发现原生会话 | 支持 | 支持 |
 | 通过官方 CLI 恢复会话 | 支持 | 支持 |
 
-Claude 的认证信息可能存放在 `CLAUDE_CONFIG_DIR` 之外，因此 Mix 不会把
-Claude 环境描述成完全隔离的 OAuth 账号，也不会承诺无法验证的账号切换。
+选择 Claude 环境后，Mix 会在后续启动时默认使用该环境。每个项目运行时都有独立的
+`CLAUDE_CONFIG_DIR`。Claude Code 自行管理该目录的登录态及其对应的 macOS 钥匙串条目。
+[Claude Code 认证文档](https://code.claude.com/docs/en/authentication)
 
 ## 在 macOS 安装
 
@@ -28,7 +29,7 @@ Mix 的目标平台为 macOS 13 及以上版本的 Apple Silicon 和 Intel Mac�
 尚无公开二进制 Release，请按下方说明从源码构建。CI 通过或本地 ad-hoc
 签名不代表正式发布验收已经完成。
 
-[Releases 页面](https://github.com/yusu1210/mix/releases)提供正式版本后，下载
+[Releases 页面](https://github.com/ohyusu/mix/releases)提供正式版本后，下载
 架构匹配的 DMG，打开后将 `mix.app` 拖入 Applications。正式发布物必须经过
 Developer ID 签名和 Apple 公证，并附带 `SHA256SUMS` 与 SBOM 文件。
 
@@ -72,8 +73,9 @@ open .build/local-app/mix.app
 信息，不要删除原生历史，也不要在任务运行时反复重试。
 
 切换过程包含前置校验、事务日志、结果验证与失败回滚。已有会话的正文、ID 和
-位置始终保留在 Codex 原生目录。跨 Provider 切换时，Mix 只会在同一可恢复
-事务内更新 Codex 必需的最小 Provider 元数据。
+位置始终保留在 Codex 原生目录。切换会按需更新 Provider 元数据；切到官方
+Astra 账号时，Mix 也会按目标账号的档位（未设置则由 Codex 选择）修复旧会话
+索引中的 `none` 推理档位，不改写聊天正文。
 
 项目列表和会话分组由 Codex 原生管理。Mix 不读取或改写桌面项目状态、偏好设置，
 也不维护第二份项目注册表。请使用当前版本的 Codex；Mix 不模拟旧版桌面项目格式，

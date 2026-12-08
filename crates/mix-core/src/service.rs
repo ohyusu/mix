@@ -60,6 +60,7 @@ const PENDING_RUNTIME_LEASE_RETENTION: Duration = Duration::from_secs(60 * 60);
 const RUNTIME_REVOKE_MARKER: &str = ".mix-credentials-revoked.json";
 const RUNTIME_CREDENTIAL_LOCK: &str = ".mix-credentials.lock";
 const RUNTIME_LEASE_DIRECTORY: &str = ".mix-credential-leases";
+const ACTIVITY_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
 struct RuntimeCredentialLease {
     path: PathBuf,
@@ -328,6 +329,7 @@ impl MixService {
                         provider.as_ref(),
                     );
                     ProfileSnapshot {
+                        id: profile.id.clone(),
                         name: profile_name.clone(),
                         label: profile.label.clone(),
                         display_label,
@@ -1032,6 +1034,11 @@ impl MixService {
     }
 
     pub fn switch(&self, app: &str, profile: &str) -> Result<SwitchOutcome> {
+        let _guard = self.lock_mutation()?;
+        self.switch_locked(app, profile)
+    }
+
+    fn switch_locked(&self, app: &str, profile: &str) -> Result<SwitchOutcome> {
         let mut stage = "validation";
         let result = self.switch_account(app, profile, &mut stage);
         if let Err(error) = &result {
@@ -1056,14 +1063,11 @@ impl MixService {
         profile: &str,
         stage: &mut &'static str,
     ) -> Result<SwitchOutcome> {
-        let _guard = self.lock_mutation()?;
         let config = self.store.load()?;
-        let mut outcome = None;
-        let mut stopped_controller = None;
-        let mut stopped_pids = Vec::new();
-        let mut restart_required = false;
+        self.ensure_no_recovery_for(&config)?;
+        let mut prepared = None;
+        let mut restart_on_failure = None;
         let operation = self.store.mutate(|config| {
-            self.ensure_no_recovery_for(config)?;
             let client = config
                 .apps
                 .get_mut(app)
@@ -1078,7 +1082,7 @@ impl MixService {
             adapter.validate_profile(client, &target)?;
             let Some(global_account) = adapter.global_account_projection() else {
                 let source = client.active_profile.replace(profile.clone());
-                outcome = Some(SwitchOutcome {
+                return Ok(SwitchOutcome {
                     status: if source.as_deref() == Some(profile.as_str()) {
                         "already_selected"
                     } else {
@@ -1088,12 +1092,10 @@ impl MixService {
                     app: app.into(),
                     from_profile: source,
                     to_profile: profile,
-                    backup: String::new(),
                     stopped_pids: Vec::new(),
                     restarted: false,
                     warning: None,
                 });
-                return Ok(());
             };
             *stage = "synchronize_credentials";
             global_account.synchronize_credentials(client, self.vault.as_ref())?;
@@ -1112,26 +1114,25 @@ impl MixService {
                 let controller = self.process_controller(client);
                 *stage = "activate_current";
                 let restarted = controller.ensure_active()?;
-                outcome = Some(SwitchOutcome {
+                return Ok(SwitchOutcome {
                     status: "already_active".into(),
                     app: app.into(),
                     from_profile: source,
                     to_profile: profile.clone(),
-                    backup: String::new(),
                     stopped_pids: Vec::new(),
                     restarted,
                     warning: None,
                 });
-                return Ok(());
             }
             *stage = "prepare_credential";
             global_account.prepare_target_credential(client, &target, self.vault.as_ref())?;
             let controller = self.process_controller(client);
-            stopped_controller = Some(controller.clone());
-            restart_required = controller.restart_configured();
+            let restart_required = controller.restart_configured();
+            if restart_required {
+                restart_on_failure = Some(controller.clone());
+            }
             *stage = "stop_client";
             let stopped = controller.stop()?;
-            stopped_pids = stopped.clone();
             *stage = "synchronize_source";
             let from_name = global_account.synchronize_source(client, self.vault.as_ref())?;
             let from = from_name
@@ -1140,7 +1141,7 @@ impl MixService {
             *stage = "prepare_history";
             let projection = global_account.switch_projection(client, &target)?;
             *stage = "prepare_transaction";
-            let journal = SwitchJournal::prepare(
+            let journal = prepared.insert(SwitchJournal::prepare(
                 &config.root,
                 SwitchPlan {
                     app,
@@ -1150,12 +1151,12 @@ impl MixService {
                     to_name: &profile,
                     to: &target,
                     file_overrides: projection.files,
-                    file_removals: projection.removals,
+                    indexes: projection.indexes,
                     file_rewrites: projection.rewrites,
                     restart_required,
                 },
                 self.vault.as_ref(),
-            )?;
+            )?);
             *stage = "apply_transaction";
             journal.apply(self.vault.as_ref())?;
             *stage = "verify_projection";
@@ -1179,79 +1180,32 @@ impl MixService {
             *stage = "synchronize_target";
             global_account.synchronize_target(client, &target, self.vault.as_ref())?;
             client.active_profile = Some(profile.clone());
-            outcome = Some(SwitchOutcome {
+            Ok(SwitchOutcome {
                 status: "switched".into(),
                 app: app.into(),
                 from_profile: from_name,
                 to_profile: profile,
-                backup: journal.backup_dir(&config.root).display().to_string(),
                 stopped_pids: stopped,
                 restarted,
                 warning,
-            });
-            Ok(())
+            })
         });
-        if let Err(error) = operation {
-            if let Some(journal) = SwitchJournal::load(&config.root)? {
-                ensure_journal_live_dir_matches_client(&config, app, &journal)?;
-                if let Some(controller) = stopped_controller.as_ref() {
-                    stop_before_recovery(controller)?;
+        let mut outcome = match operation {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if let Some(journal) = prepared {
+                    return self.rollback_failed_switch(&config, app, journal, error);
                 }
-                let restart_required = journal.restart_required();
-                let from_profile = journal.from_profile.clone();
-                let to_profile = journal.to_profile.clone();
-                let old_client = config.apps.get(app);
-                journal.restore(&config.root, self.vault.as_ref())?;
-                self.store
-                    .mutate(|config| {
-                        let client = config
-                            .apps
-                            .get_mut(app)
-                            .ok_or_else(|| Error::not_found("client", app))?;
-                        client.active_profile = from_profile.clone();
-                        Ok(())
-                    })
-                    .map_err(|restore_error| {
-                        Error::new(
-                            ErrorCode::MixSwitchRecoveryFailed,
-                            format!(
-                                "the live account was restored, but Mix state could not be restored; the recovery journal was preserved: {restore_error}"
-                            ),
-                        )
-                    })?;
-                let cleanup = journal
-                    .cleanup_after_restore(&config.root, self.vault.as_ref())
-                    .err();
-                if restart_required {
-                    if let Some(client) = old_client {
-                        if let Err(restart) = self.process_controller(client).start() {
-                            return Err(Error::new(
-                                ErrorCode::MixSwitchRecoveryFailed,
-                                format!("account switch was restored but the client could not restart: {restart}"),
-                            ));
-                        }
-                    }
-                }
-                return Err(rolled_back_error(
-                    error,
-                    cleanup,
-                    from_profile.as_deref(),
-                    &to_profile,
-                ));
-            }
-            if restart_required {
-                if let Some(controller) = stopped_controller {
-                    if let Err(restart) = controller.ensure_active() {
-                        return Err(Error::new(
+                if let Some(controller) = restart_on_failure {
+                    controller.ensure_active().map_err(|restart| Error::new(
                             ErrorCode::MixSwitchRecoveryFailed,
                             format!("account switch did not start and the client could not restart: {restart}"),
-                        ));
-                    }
+                    ))?;
                 }
+                return Err(error);
             }
-            return Err(error);
-        }
-        if let Some(journal) = SwitchJournal::load(&config.root)? {
+        };
+        if let Some(journal) = prepared {
             *stage = "commit_transaction";
             ensure_journal_belongs_to_client(&config, app, &journal)?;
             if let Err(error) = journal.commit(&config.root, self.vault.as_ref()) {
@@ -1259,10 +1213,8 @@ impl MixService {
                 let finalized = error.details.get("applied").and_then(Value::as_bool) == Some(true)
                     || pending.as_ref().is_some_and(SwitchJournal::is_committed);
                 if finalized {
-                    if let Some(outcome) = outcome.as_mut() {
-                        outcome.status = "switched_cleanup_pending".into();
-                        outcome.warning = Some(error.to_string());
-                    }
+                    outcome.status = "switched_cleanup_pending".into();
+                    outcome.warning = Some(error.to_string());
                 } else {
                     // The commit marker could not be made durable, so this
                     // is still a recoverable prepared transaction. Restore
@@ -1275,44 +1227,10 @@ impl MixService {
                             ),
                         )
                     })?;
-                    if let Some(controller) = stopped_controller.as_ref() {
-                        stop_before_recovery(controller)?;
-                    }
-                    let restart_required = pending.restart_required();
-                    let from_profile = pending.from_profile.clone();
-                    let to_profile = pending.to_profile.clone();
-                    pending.restore(&config.root, self.vault.as_ref())?;
-                    self.store.mutate(|config| {
-                        let client = config
-                            .apps
-                            .get_mut(app)
-                            .ok_or_else(|| Error::not_found("client", app))?;
-                        client.active_profile = from_profile.clone();
-                        Ok(())
-                    })?;
-                    let cleanup = pending
-                        .cleanup_after_restore(&config.root, self.vault.as_ref())
-                        .err();
-                    if restart_required {
-                        if let Some(client) = config.apps.get(app) {
-                            self.process_controller(client).start()?;
-                        }
-                    }
-                    return Err(rolled_back_error(
-                        error,
-                        cleanup,
-                        from_profile.as_deref(),
-                        &to_profile,
-                    ));
+                    return self.rollback_failed_switch(&config, app, pending, error);
                 }
             }
         }
-        let mut outcome = outcome.ok_or_else(|| {
-            Error::new(
-                ErrorCode::MixInternalError,
-                "account switch completed without a result",
-            )
-        })?;
         if matches!(
             outcome.status.as_str(),
             "already_active" | "already_selected"
@@ -1324,13 +1242,59 @@ impl MixService {
         } else {
             "switch"
         };
-        if let Err(error) = self.record_activity(activity, serde_json::to_value(&outcome)?) {
+        let mut data = serde_json::to_value(&outcome)?;
+        if let Some(previous) = outcome
+            .from_profile
+            .as_ref()
+            .and_then(|name| config.apps[app].profiles.get(name))
+        {
+            data["from_profile_id"] = json!(previous.id);
+        }
+        if let Err(error) = self.record_activity(activity, data) {
             outcome.warning = Some(match outcome.warning.take() {
                 Some(existing) => format!("{existing}; activity log: {error}"),
                 None => format!("activity log: {error}"),
             });
         }
         Ok(outcome)
+    }
+
+    fn rollback_failed_switch(
+        &self,
+        config: &crate::Config,
+        app: &str,
+        journal: SwitchJournal,
+        cause: Error,
+    ) -> Result<SwitchOutcome> {
+        ensure_journal_live_dir_matches_client(config, app, &journal)?;
+        let controller = self.process_controller(&config.apps[app]);
+        stop_before_recovery(&controller)?;
+        let restart = journal.restart_required();
+        let from = journal.from_profile.clone();
+        let to = journal.to_profile.clone();
+        journal.restore(&config.root, self.vault.as_ref())?;
+        self.store.mutate(|config| {
+            let client = config.apps.get_mut(app).ok_or_else(|| Error::not_found("client", app))?;
+            client.active_profile = from.clone();
+            Ok(())
+        }).map_err(|error| Error::new(
+            ErrorCode::MixSwitchRecoveryFailed,
+            format!("the live account was restored, but Mix state could not be restored; the recovery journal was preserved: {error}"),
+        ))?;
+        let cleanup = journal
+            .cleanup_after_restore(&config.root, self.vault.as_ref())
+            .err();
+        if restart {
+            controller.start().map_err(|error| {
+                Error::new(
+                    ErrorCode::MixSwitchRecoveryFailed,
+                    format!(
+                        "account switch was restored but the client could not restart: {error}"
+                    ),
+                )
+            })?;
+        }
+        Err(rolled_back_error(cause, cleanup, from.as_deref(), &to))
     }
 
     pub fn recover_interrupted_switch(&self) -> Result<Value> {
@@ -1344,7 +1308,7 @@ impl MixService {
         })?;
         let app = journal.app.clone();
         let from = journal.from_profile.clone();
-        ensure_journal_belongs_to_client(&config, &app, &journal)?;
+        ensure_journal_live_dir_matches_client(&config, &app, &journal)?;
         if journal.is_cleanup_pending() {
             journal.finish_recovery(&config.root, self.vault.as_ref())?;
             return Ok(json!({"status":"cleanup_completed","app":app}));
@@ -1355,7 +1319,6 @@ impl MixService {
             .get(&app)
             .ok_or_else(|| Error::not_found("client", &app))?
             .clone();
-        ensure_journal_live_dir_matches_client(&config, &app, &journal)?;
         let controller = self.process_controller(&client);
         controller.stop()?;
         journal.restore(&config.root, self.vault.as_ref())?;
@@ -1620,38 +1583,13 @@ impl MixService {
         }
         let mut native_environment_profile = None;
         if session.profile.is_none() {
-            let workspace = session.workspace.as_deref().and_then(|id| {
-                workspaces_from(&config)
-                    .into_iter()
-                    .find(|workspace| workspace.id == id)
-            });
-            if let Some(conflicts) = workspace
-                .as_ref()
-                .and_then(|workspace| workspace.binding_conflicts.get(app))
-            {
-                return Err(Error::new(
-                    ErrorCode::MixConflict,
-                    "resolve the conflicting project account bindings before continuing the session",
-                )
-                .details(json!({"profiles":conflicts})));
-            }
-            let expected = workspace
-                .as_ref()
-                .and_then(|workspace| workspace.bindings.get(app));
-            if let Some(expected) = expected {
-                let current = self.adapters.get(client.adapter).observed_profile(client);
-                if current.as_deref() != Some(expected.as_str()) {
-                    return Err(Error::new(
-                        ErrorCode::MixConflict,
-                        "switch to the account or environment bound to this project before continuing the session",
-                    )
-                    .details(json!({"expected_profile":expected,"current_profile":current})));
-                }
-            }
+            let workspaces = workspaces_from(&config);
+            let workspace = registered_project_for(&workspaces, session.cwd.as_deref());
+            let expected = self.check_project_binding(app, client, workspace)?;
             native_environment_profile = self
                 .adapters
                 .get(client.adapter)
-                .native_session_environment_profile(client, expected.map(String::as_str));
+                .native_session_environment_profile(client, expected);
         }
         let mut resume_client = client.clone();
         let mut environment = BTreeMap::new();
@@ -1720,6 +1658,36 @@ impl MixService {
         Ok(json!({"status":"launched","app":app,"session":session.id}))
     }
 
+    fn check_project_binding<'a>(
+        &self,
+        app: &str,
+        client: &ClientConfig,
+        workspace: Option<&'a WorkspaceSnapshot>,
+    ) -> Result<Option<&'a str>> {
+        let Some(workspace) = workspace else {
+            return Ok(None);
+        };
+        if let Some(conflicts) = workspace.binding_conflicts.get(app) {
+            return Err(Error::new(
+                ErrorCode::MixConflict,
+                "resolve the conflicting project bindings first",
+            )
+            .details(json!({"profiles":conflicts})));
+        }
+        let expected = workspace.bindings.get(app).map(String::as_str);
+        if let Some(expected) = expected {
+            let current = self.adapters.get(client.adapter).observed_profile(client);
+            if current.as_deref() != Some(expected) {
+                return Err(Error::new(
+                    ErrorCode::MixConflict,
+                    "switch to the account or environment bound to this project first",
+                )
+                .details(json!({"expected_profile":expected,"current_profile":current})));
+            }
+        }
+        Ok(expected)
+    }
+
     pub fn open_native(&self, app: &str, cwd: Option<&str>) -> Result<Value> {
         let _guard = self.lock_mutation()?;
         let config = self.store.load()?;
@@ -1737,6 +1705,12 @@ impl MixService {
                 "project directory does not exist",
             ));
         }
+        let workspaces = workspaces_from(&config);
+        self.check_project_binding(
+            app,
+            client,
+            registered_project_for(&workspaces, path.to_str()),
+        )?;
         let argv = self
             .adapters
             .get(client.adapter)
@@ -2070,11 +2044,15 @@ impl MixService {
     }
 
     pub fn switch_back_from_activity(&self, activity_id: &str) -> Result<Value> {
+        let _guard = self.lock_mutation()?;
         let activity = self
             .activities(500)?
             .into_iter()
             .find(|activity| activity.id == activity_id)
             .ok_or_else(|| Error::not_found("activity", activity_id))?;
+        if activity.kind != "switch" {
+            return Err(Error::invalid("this activity is not an account switch"));
+        }
         let app = activity
             .data
             .get("app")
@@ -2085,7 +2063,17 @@ impl MixService {
             .get("from_profile")
             .and_then(Value::as_str)
             .ok_or_else(|| Error::invalid("activity has no previous account"))?;
-        serde_json::to_value(self.switch(app, profile)?).map_err(Error::from)
+        let config = self.store.load()?;
+        let previous = config
+            .apps
+            .get(app)
+            .and_then(|client| client.profiles.get(profile));
+        if !previous.is_some_and(|saved| {
+            Some(saved.id.as_str()) == activity.data.get("from_profile_id").and_then(Value::as_str)
+        }) {
+            return Err(Error::not_found("previous account", profile));
+        }
+        serde_json::to_value(self.switch_locked(app, profile)?).map_err(Error::from)
     }
 
     pub fn delete_workspace(&self, workspace: &str) -> Result<Value> {
@@ -2349,7 +2337,7 @@ impl MixService {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(Error::io("cannot inspect Mix activity", error)),
             }
-            let payload = read_bounded(&path, 5 * 1024 * 1024, "cannot read Mix activity")?;
+            let payload = read_bounded(&path, ACTIVITY_LOG_BYTES, "cannot read Mix activity")?;
             rows.extend(
                 payload
                     .split(|byte| *byte == b'\n')
@@ -2369,16 +2357,6 @@ impl MixService {
         lock.lock_exclusive()
             .map_err(|error| Error::io("cannot lock Mix activity", error))?;
         let path = config.root.join("activity.jsonl");
-        if path
-            .metadata()
-            .is_ok_and(|metadata| metadata.len() >= 5 * 1024 * 1024)
-        {
-            let archive = config.root.join("activity.jsonl.1");
-            let _ = fs::remove_file(&archive);
-            fs::rename(&path, archive)
-                .map_err(|error| Error::io("cannot rotate Mix activity", error))?;
-            crate::fs::sync_directory(&config.root)?;
-        }
         let mut data = match value {
             Value::Object(data) => data,
             _ => Default::default(),
@@ -2392,6 +2370,9 @@ impl MixService {
         };
         let mut payload = serde_json::to_vec(&activity)?;
         payload.push(b'\n');
+        let remaining = ACTIVITY_LOG_BYTES
+            .checked_sub(payload.len() as u64)
+            .ok_or_else(|| Error::invalid("activity exceeds the log size limit"))?;
         let mut options = OpenOptions::new();
         options.create(true).append(true);
         if let Ok(metadata) = fs::symlink_metadata(&path) {
@@ -2400,6 +2381,11 @@ impl MixService {
                     ErrorCode::MixLocalFailure,
                     "Mix activity path is not a regular file",
                 ));
+            }
+            if metadata.len() > remaining {
+                fs::rename(&path, config.root.join("activity.jsonl.1"))
+                    .map_err(|error| Error::io("cannot rotate Mix activity", error))?;
+                crate::fs::sync_directory(&config.root)?;
             }
         }
         #[cfg(unix)]
@@ -5075,7 +5061,7 @@ mod tests {
         assert_eq!(outcome.status, "selected");
         assert_eq!(outcome.from_profile.as_deref(), Some("environment-1"));
         assert_eq!(outcome.to_profile, "environment-2");
-        assert!(outcome.backup.is_empty());
+        assert!(!SwitchJournal::path(service.store.root().unwrap()).exists());
         assert!(outcome.stopped_pids.is_empty());
         assert!(!outcome.restarted);
         assert_eq!(
@@ -5216,6 +5202,22 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["codex", "claude"]
         );
+    }
+
+    #[test]
+    fn appending_an_activity_keeps_both_log_files_readable_at_the_size_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let service = service(root.path());
+        service.initialize().unwrap();
+        let path = service.store.root().unwrap().join("activity.jsonl");
+        let mut bytes = br#"{"id":"first","kind":"switch","at":"now"}"#.to_vec();
+        bytes.resize(ACTIVITY_LOG_BYTES as usize - 2, b' ');
+        bytes.push(b'\n');
+        fs::write(&path, bytes).unwrap();
+        service.record_activity("second", json!({})).unwrap();
+        let rows = service.state().unwrap().activity;
+        assert_eq!(rows[0].kind, "second");
+        assert_eq!(rows[1].id, "first");
     }
 
     #[test]
@@ -5679,6 +5681,32 @@ mod tests {
             .unwrap()
             .count();
         assert_eq!(credential_files, 2);
+
+        let event = &service.activities(1).unwrap()[0];
+        assert_eq!(
+            service.switch_back_from_activity(&event.id).unwrap()["to_profile"],
+            "account-1"
+        );
+        service.switch("codex", "account-2").unwrap();
+        service.delete_profile("codex", "account-1", true).unwrap();
+        let third = json!({"tokens":{"account_id":"account-c","access_token":"c"}});
+        fs::write(live.join("auth.json"), serde_json::to_vec(&third).unwrap()).unwrap();
+        let recreated = service
+            .capture_current_account("codex", None, Some("A"))
+            .unwrap();
+        assert_eq!(recreated["profile"], "account-1");
+        service.switch("codex", "account-2").unwrap();
+        assert_eq!(
+            service
+                .switch_back_from_activity(&event.id)
+                .unwrap_err()
+                .code,
+            ErrorCode::MixNotFound
+        );
+        assert_eq!(
+            crate::CodexAdapter::parse_auth(&live.join("auth.json")).unwrap(),
+            account_b
+        );
     }
 
     #[test]
@@ -6194,7 +6222,7 @@ enabled = true
             toml::from_str::<toml::Table>(std::str::from_utf8(&effective).unwrap()).unwrap();
 
         assert_eq!(document["model"].as_str(), Some("target-model"));
-        assert_eq!(document["model_reasoning_effort"].as_str(), Some("high"));
+        assert_eq!(document["model_reasoning_effort"].as_str(), Some("none"));
         assert_eq!(document["model_provider"].as_str(), Some("target"));
         assert_eq!(
             document["cli_auth_credentials_store"].as_str(),
@@ -6322,6 +6350,10 @@ enabled = true
             (
                 "model_provider = \"gateway-a\"\n[model_providers.gateway-a]\nbase_url = \"https://new.example\"\n",
                 "model_provider = \"gateway-a\"\n[model_providers.gateway-a]\nbase_url = \"https://stale.example\"\n",
+            ),
+            (
+                "model = 'gpt-6.2-astra'\n",
+                "model = 'gpt-6.2-astra'\nmodel_reasoning_effort = 'none'\n",
             ),
         ];
 
@@ -7378,6 +7410,29 @@ base_url = "https://company-b.example"
     }
 
     #[test]
+    fn two_environments_cannot_share_a_runtime_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let service = service(root.path());
+        service.initialize().unwrap();
+        service
+            .register_client("claude", AdapterKind::Claude, root.path().join("claude"))
+            .unwrap();
+        service
+            .add_profile("claude", Some("one"), crate::ProfileInput::default())
+            .unwrap();
+        let result = service.store.mutate(|config| {
+            let profiles = &mut config.apps.get_mut("claude").unwrap().profiles;
+            profiles.insert("two".into(), profiles["one"].clone());
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().code, ErrorCode::MixConfigInvalid);
+        assert_eq!(
+            service.store.load().unwrap().apps["claude"].profiles.len(),
+            1
+        );
+    }
+
+    #[test]
     fn missing_profile_identities_are_rejected() {
         let root = tempfile::tempdir().unwrap();
         let service = service(root.path());
@@ -7453,7 +7508,7 @@ base_url = "https://company-b.example"
                 to_name: "new",
                 to: &target,
                 file_overrides: BTreeMap::new(),
-                file_removals: BTreeSet::new(),
+                indexes: Vec::new(),
                 file_rewrites: Vec::new(),
                 restart_required: false,
             },
@@ -7461,6 +7516,12 @@ base_url = "https://company-b.example"
         )
         .unwrap();
         journal.apply(service.vault.as_ref()).unwrap();
+        let journal_path = SwitchJournal::path(mix_root);
+        let before = fs::read(&journal_path).unwrap();
+        let error = service.switch("codex", "new").unwrap_err();
+        assert_eq!(error.code, ErrorCode::MixSwitchRecoveryRequired);
+        assert_eq!(fs::read(live.join("config.toml")).unwrap(), b"new");
+        assert_eq!(fs::read(&journal_path).unwrap(), before);
         service
             .store
             .mutate(|config| {
@@ -7696,6 +7757,51 @@ base_url = "https://company-b.example"
             .delete_workspace(project.to_string_lossy().as_ref())
             .unwrap();
         assert!(service.store.load().unwrap().workspace_bindings.is_empty());
+    }
+
+    #[test]
+    fn native_project_open_rechecks_the_login_after_an_external_switch() {
+        let root = tempfile::tempdir().unwrap();
+        let live = root.path().join("native");
+        let project = root.path().join("project");
+        let child = project.join("src");
+        fs::create_dir_all(&live).unwrap();
+        fs::create_dir_all(&child).unwrap();
+        fs::write(
+            live.join("config.toml"),
+            "cli_auth_credentials_store='file'",
+        )
+        .unwrap();
+        let login = |id: &str| {
+            fs::write(
+                live.join("auth.json"),
+                json!({"tokens":{"account_id":id,"access_token":"fixture"}}).to_string(),
+            )
+            .unwrap();
+        };
+        login("first");
+        let service = service(root.path());
+        service.initialize().unwrap();
+        service
+            .register_client("codex", AdapterKind::Codex, live.clone())
+            .unwrap();
+        let account = service
+            .capture_current_account("codex", Some("first"), Some("First"))
+            .unwrap();
+        let profile = account["profile"].as_str().unwrap();
+        service
+            .bind_workspace(
+                project,
+                BTreeMap::from([("codex".into(), profile.into())]),
+                None,
+            )
+            .unwrap();
+
+        login("second");
+        let error = service.open_native("codex", child.to_str()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::MixConflict);
+        assert_eq!(error.details["expected_profile"], profile);
+        assert!(error.details["current_profile"].is_null());
     }
 
     #[test]
@@ -8013,15 +8119,23 @@ enabled = true
         let cases = [
             (
                 "official-to-official",
+                "model = \"gpt-6.2-astra\"\nmodel_reasoning_effort = \"low\"\n",
+                oauth("official-a"),
+                "model = \"gpt-6.2-astra\"\nmodel_reasoning_effort = \"ultra\"\n",
+                oauth("official-b"),
+                "openai",
+            ),
+            (
+                "official-unset-effort",
                 "model = \"official\"\n",
                 oauth("official-a"),
-                "model = \"official\"\n",
+                "model = \"gpt-6.2-astra\"\n",
                 oauth("official-b"),
                 "openai",
             ),
             (
                 "official-to-custom",
-                "model = \"official\"\n",
+                "model = \"gpt-6.2-astra\"\nmodel_reasoning_effort = \"high\"\n",
                 oauth("official-a"),
                 "model_provider = \"gateway\"\n[model_providers.gateway]\nname = \"Gateway\"\nbase_url = \"https://gateway.example/v1\"\nwire_api = \"responses\"\n",
                 json!({"OPENAI_API_KEY":"gateway-key"}),
@@ -8185,10 +8299,12 @@ enabled = true
                 let database = live.join(relative);
                 let seed = database.with_extension("seed");
                 let connection = rusqlite::Connection::open(&seed).unwrap();
-                connection.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE threads (rollout_path TEXT, model_provider TEXT);").unwrap();
+                connection.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE threads (rollout_path TEXT, model_provider TEXT, model TEXT, reasoning_effort TEXT, id TEXT PRIMARY KEY NOT NULL DEFAULT (hex(randomblob(16))));").unwrap();
                 connection
                     .execute(
-                        "INSERT INTO threads VALUES ('sessions/rollout.jsonl', ?1)",
+                        "INSERT INTO threads (rollout_path, model_provider, model, reasoning_effort) VALUES ('sessions/rollout.jsonl', ?1, 'gpt-6.2-astra', 'none'),
+                         (NULL, ?1, 'gpt-6.2-astra', 'high'), (NULL, ?1, 'other', 'none'),
+                         (NULL, ?1, 'gpt-6.2-astra', NULL)",
                         [&source_provider],
                     )
                     .unwrap();
@@ -8203,6 +8319,13 @@ enabled = true
 
             assert_eq!(outcome.status, "switched", "case: {name}");
             let live_config = crate::adapter::read_codex_config(&live.join("config.toml")).unwrap();
+            assert_eq!(
+                live_config.get("model_reasoning_effort"),
+                toml::from_str::<toml::Table>(target_config)
+                    .unwrap()
+                    .get("model_reasoning_effort"),
+                "target effort in {name}"
+            );
             assert_eq!(
                 crate::adapter::codex_endpoint_host(&live_config),
                 crate::adapter::codex_endpoint_host(&toml::from_str(target_config).unwrap()),
@@ -8226,6 +8349,23 @@ enabled = true
             );
             for relative in ["state_5.sqlite", "sqlite/state_5.sqlite"] {
                 let connection = rusqlite::Connection::open(live.join(relative)).unwrap();
+                let efforts: Vec<Option<String>> = connection
+                    .prepare("SELECT reasoning_effort FROM threads ORDER BY rowid")
+                    .unwrap()
+                    .query_map([], |row| row.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                let repaired = match name {
+                    "official-to-official" => Some("ultra".into()),
+                    "official-unset-effort" => None,
+                    _ => Some("none".into()),
+                };
+                assert_eq!(
+                    efforts,
+                    [repaired, Some("high".into()), Some("none".into()), None],
+                    "case: {name}"
+                );
                 assert_eq!(
                     connection
                         .query_row("SELECT model_provider FROM threads", [], |row| row
@@ -8239,6 +8379,13 @@ enabled = true
             // A -> B -> A must restore account/route and preserve transcript bytes.
             service.switch("codex", "source").unwrap();
             let live_config = crate::adapter::read_codex_config(&live.join("config.toml")).unwrap();
+            assert_eq!(
+                live_config.get("model_reasoning_effort"),
+                toml::from_str::<toml::Table>(source_config)
+                    .unwrap()
+                    .get("model_reasoning_effort"),
+                "restored effort in {name}"
+            );
             assert_eq!(
                 crate::adapter::codex_endpoint_host(&live_config),
                 crate::adapter::codex_endpoint_host(&toml::from_str(source_config).unwrap()),

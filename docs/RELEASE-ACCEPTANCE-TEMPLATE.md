@@ -64,11 +64,14 @@ Evidence / 证据：`<tester, UTC, versions, sanitized logs/screenshots, result,
 
 Workflow check: `codex_account_switch_history_rollback`
 
+- [ ] Keep a native WAL reader open during a switch. Verify it sees the new route on its next read transaction. Inject a failed switch across two index files and verify recovery preserves another connection's new thread, title edit and explicit effort selection.
+
 - [ ] Prepare two dedicated Codex accounts and pre-existing native sessions in the same persistent workspace/runtime.
 - [ ] Switch A → B from the main window and B → A from the menu bar. Each explicit target-account selection starts the same Core transaction without a second modal, stops only the exact client, creates a backup and non-secret activity event, and rejects rapid duplicate actions.
 - [ ] When A and B use different Providers, the restarted Codex client uses the target route before its first request and never sends the target credential to the previously active endpoint; continuing an old thread from Mix explicitly uses the selected Provider.
 - [ ] Record the exact Codex App and bundled CLI versions. Verify both lifecycle paths: switching a running Codex client, and opening Codex when the requested account is already active but the app is closed. Process appearance or a successful `open` exit code alone is insufficient evidence that the client is ready.
-- [ ] No export/import is performed. Native indexes remain client-owned; only the documented Provider metadata fields may change, while rollout bodies and transcript content remain byte-stable and visible after both directions of switching.
+- [ ] No export/import is performed. Native indexes remain client-owned; only the documented Provider metadata and rejected Astra thread effort may change, while rollout bodies and transcript content remain byte-stable and visible after both directions of switching.
+- [ ] With two disposable official-route Astra accounts, reproduce a rejected `none` in a chat, switch using Mix, and resume the same thread with no turn-level override. The bundled Codex must send an accepted effort to a loopback fixture and finish the turn. Check both an explicit target effort and a target that uses the native default.
 - [ ] Add or change MCP servers, plugins, projects, features, notifications and personality after capturing A and B. Switching A → B → A preserves those latest shared settings while applying only each account's Provider/endpoint/model compatibility overlay; unrelated settings in a profile cannot restore stale shared values.
 - [ ] Account switching leaves native desktop project state, its backup, and unrelated files byte-identical; missing, malformed, and future desktop state formats do not prevent switching.
 - [ ] A recovery-grade A session opens through one-click **Continue** using the exact native resume command and original working directory; B rows never claim one-click resume or export support.
@@ -83,7 +86,7 @@ Evidence / 证据：`<before/after catalog counts, sanitized backup/activity pro
 
 Workflow check: `claude_auth_and_native_resume`
 
-- [ ] Official Claude authentication is tested on both architectures without claiming that `CLAUDE_CONFIG_DIR` switches macOS Keychain OAuth accounts.
+- [ ] On both architectures, sign in through Claude Code in a Mix project runtime, resume a chat there, and verify the login in the original native configuration directory.
 - [ ] Two environment profiles preserve their native directories and project transcripts.
 - [ ] A verified Claude transcript resumes through the official native `--resume` contract with the expected project directory.
 - [ ] A native Claude resume inherits the most-specific project-bound environment, or the active environment when unbound; API-key and gateway variables are present in the launched process without appearing in argv or handoff text.

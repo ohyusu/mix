@@ -1,4 +1,5 @@
 mod adapter;
+mod codex_index;
 mod error;
 mod fs;
 mod model;
@@ -13,6 +14,7 @@ pub use adapter::{
     AdapterRegistry, CapturedAccount, ClaudeAdapter, CodexAdapter, GlobalAccountProjection,
     SwitchProjection,
 };
+pub use codex_index::CodexIndexUpdate;
 pub use error::{Error, ErrorCode, Result};
 pub use model::*;
 pub use process::ProcessSpec;

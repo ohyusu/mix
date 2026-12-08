@@ -3,6 +3,7 @@ export type Theme = "system" | "light" | "dark";
 export type View = "workspaces" | "environments" | "sessions" | "activity" | "settings";
 
 export type Profile = {
+  id: string;
   name: string;
   label: string;
   display_label?: string;
@@ -77,6 +78,7 @@ export type Activity = {
   app?: string;
   profile?: string;
   from_profile?: string;
+  from_profile_id?: string;
   to_profile?: string;
   workspace?: string;
   cwd?: string;
@@ -84,7 +86,6 @@ export type Activity = {
   files?: string[];
   secret_files?: string[];
   at?: string;
-  backup?: string;
 };
 
 export type Session = {

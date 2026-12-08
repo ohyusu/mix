@@ -210,6 +210,9 @@ fn atomic_replace(path: &Path, write: impl FnOnce(&mut File) -> std::io::Result<
 pub fn atomic_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<()> {
     let mut payload = serde_json::to_vec_pretty(value).map_err(Error::from)?;
     payload.push(b'\n');
+    if payload.len() as u64 > MAX_LOCAL_JSON_BYTES {
+        return Err(Error::invalid("local JSON exceeds the read limit"));
+    }
     atomic_write(path, &payload)
 }
 
@@ -276,6 +279,16 @@ mod tests {
             safe_relative("sessions/a.jsonl").unwrap(),
             Path::new("sessions/a.jsonl")
         );
+    }
+
+    #[test]
+    fn oversized_json_preserves_the_last_readable_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.json");
+        atomic_json(&path, &"saved").unwrap();
+        assert!(atomic_json(&path, &"x".repeat(MAX_LOCAL_JSON_BYTES as usize)).is_err());
+        let saved = read_bounded(&path, MAX_LOCAL_JSON_BYTES, "config").unwrap();
+        assert_eq!(serde_json::from_slice::<String>(&saved).unwrap(), "saved");
     }
 
     #[test]

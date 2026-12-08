@@ -113,13 +113,12 @@ transaction, and exit status as the CLI. Install Mix's CLI first, or set
 `MIX_BIN=/absolute/path/to/mix` to a binary built from this project. There is
 no Python runtime, external switching script, or second account registry.
 
-Before switching OAuth accounts, Mix selects the newest same-account credential
-and refreshes it, even if the access token has not expired. If it is rejected,
-Mix can try another matching credential from Mix or the native login before
-asking for sign-in. Mix does not read other account managers' storage. Only
-identity-checked, successfully refreshed credentials are saved, and Provider
-routes remain paired with their accounts. API-key accounts do not use this
-refresh path. Network errors and rate limits do not trigger sign-in.
+Before switching OAuth accounts, Mix selects the newest matching credential.
+An access token valid for more than five minutes can be used immediately.
+When refresh is necessary and the server rejects the credential, Mix can try
+another matching credential from Mix or the native login. A network error or
+rate limit is reported so the switch can be retried. API-key accounts use their
+saved key and Provider route.
 
 `run` creates a persistent project runtime and launches the selected client
 with `CODEX_HOME` or `CLAUDE_CONFIG_DIR`; different projects can run
@@ -169,7 +168,10 @@ or transcript contents.
 Mix never accepts a credential as a command-line argument or prints credential
 values. The Codex adapter reads and, only during a verified official/custom
 Provider switch, minimally updates Codex's own `threads.model_provider` index
-field and verifiable fixed-width `session_meta` headers. Missing, pruned, or
+field and verifiable `session_meta` Provider headers. When switching to an
+official Astra account, Mix also repairs
+that model's saved `none` effort in the native index, even if both accounts
+use the same Provider. Missing, pruned, or
 malformed native rollouts are not a switch error and remain unrecoverable
 during session discovery. It never copies or rewrites conversation bodies, and
 the operation is journaled and reversible.

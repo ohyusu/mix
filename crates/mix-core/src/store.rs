@@ -179,14 +179,16 @@ pub fn validate(config: &Config) -> Result<()> {
                 ));
             }
         }
+        let mut profile_ids = std::collections::BTreeSet::new();
         for (profile_name, profile) in &app.profiles {
             validate_identifier(profile_name, "account name")?;
             if !uuid::Uuid::parse_str(&profile.id)
                 .is_ok_and(|value| value.to_string() == profile.id)
+                || !profile_ids.insert(&profile.id)
             {
                 return Err(Error::new(
                     ErrorCode::MixConfigInvalid,
-                    format!("account {name}/{profile_name} has an invalid immutable identity"),
+                    format!("account {name}/{profile_name} requires a unique immutable identity"),
                 ));
             }
             if invalid_display_text(&profile.label, 120) {

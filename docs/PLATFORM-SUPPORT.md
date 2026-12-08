@@ -21,8 +21,8 @@ Client capabilities are intentionally narrower than platform support:
 - Codex supports managed global account switching, custom Provider routing,
   isolated project runtimes, native session discovery, and native resume.
 - Claude Code supports isolated environments, native session discovery, and
-  native resume. Mix does not claim full Claude OAuth account switching because
-  official authentication can live outside `CLAUDE_CONFIG_DIR`.
+  native resume. Selecting an environment controls launches from Mix. Claude
+  Code manages the login for each runtime directory.
 
 Native session files remain owned by each client on every platform. Mix does
 not export, import, or move conversation bodies.

@@ -1,3 +1,4 @@
+use crate::codex_index::{CodexIndexUpdate, IndexAction, DATABASES};
 use crate::fs::{
     atomic_copy, atomic_json, atomic_write, private_scoped_dir, read_bounded, remove_durable,
     safe_child, validate_scoped_path, MAX_LOCAL_JSON_BYTES,
@@ -9,7 +10,7 @@ use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-const JOURNAL_VERSION: u32 = 5;
+const JOURNAL_VERSION: u32 = 6;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -30,6 +31,7 @@ pub struct SwitchJournal {
     pub created_at: String,
     live_dir: PathBuf,
     files: Vec<FileMutation>,
+    indexes: Vec<CodexIndexUpdate>,
     rewrites: Vec<FileTokenRewrite>,
     secrets: Vec<SecretMutation>,
     restart_required: bool,
@@ -44,7 +46,7 @@ pub struct SwitchPlan<'a> {
     pub to_name: &'a str,
     pub to: &'a Profile,
     pub file_overrides: BTreeMap<String, Vec<u8>>,
-    pub file_removals: BTreeSet<String>,
+    pub indexes: Vec<CodexIndexUpdate>,
     pub file_rewrites: Vec<FileTokenRewrite>,
     pub restart_required: bool,
 }
@@ -116,7 +118,6 @@ impl SwitchJournal {
             .flat_map(|profile| profile.files.keys())
             .chain(plan.to.files.keys())
             .chain(plan.file_overrides.keys())
-            .chain(plan.file_removals.iter())
             .cloned()
             .collect::<BTreeSet<_>>();
         let secret_names = plan
@@ -145,16 +146,7 @@ impl SwitchJournal {
                     let backup = safe_child(&backup_dir, &format!("files/{relative}"))?;
                     atomic_copy(&live, &backup)?;
                 }
-                let target = if plan.file_removals.contains(&relative) {
-                    if plan.file_overrides.contains_key(&relative)
-                        || plan.to.files.contains_key(&relative)
-                    {
-                        return Err(Error::invalid(
-                            "a switch file cannot be both removed and materialized",
-                        ));
-                    }
-                    None
-                } else if let Some(payload) = plan.file_overrides.get(&relative) {
+                let target = if let Some(payload) = plan.file_overrides.get(&relative) {
                     let target = safe_child(&backup_dir, &format!("targets/{relative}"))?;
                     atomic_write(&target, payload)?;
                     Some(target)
@@ -212,7 +204,7 @@ impl SwitchJournal {
                 }
                 let live = safe_child(plan.live_dir, &rewrite.relative)?;
                 let current = read_at(&live, rewrite.offset, rewrite.from.len())?;
-                if current != rewrite.from && current != rewrite.to {
+                if current != rewrite.from {
                     return Err(Error::new(
                         ErrorCode::MixConflict,
                         format!(
@@ -233,26 +225,19 @@ impl SwitchJournal {
                 created_at: chrono::Utc::now().to_rfc3339(),
                 live_dir: plan.live_dir.to_path_buf(),
                 files,
+                indexes: plan.indexes,
                 rewrites,
                 secrets,
                 restart_required: plan.restart_required,
                 phase: JournalPhase::Prepared,
             };
             validate_journal(root, &journal)?;
-            let mut payload = serde_json::to_vec_pretty(&journal)?;
-            payload.push(b'\n');
-            if payload.len() as u64 > MAX_LOCAL_JSON_BYTES {
-                return Err(Error::invalid(
-                    "the switch journal exceeds the recovery size limit",
-                ));
-            }
+            #[cfg(target_os = "macos")]
+            journal.check_open_history_files()?;
             let path = Self::path(root);
             let parent = path.parent().ok_or_else(invalid_journal)?;
             private_scoped_dir(parent, &root.join("transactions"))?;
-            if let Err(error) = atomic_write(&path, &payload) {
-                let _ = journal.remove_backup_secrets(vault);
-                return Err(error);
-            }
+            atomic_json(&path, &journal)?;
             Ok(journal)
         })();
         if result.is_err() {
@@ -265,7 +250,7 @@ impl SwitchJournal {
         result
     }
 
-    pub fn backup_dir(&self, root: &Path) -> PathBuf {
+    fn backup_dir(&self, root: &Path) -> PathBuf {
         backup_dir(root, &self.id)
     }
 
@@ -309,13 +294,23 @@ impl SwitchJournal {
         for rewrite in &self.rewrites {
             apply_rewrite(&self.live_dir, rewrite, true)?;
         }
+        for index in &self.indexes {
+            index.run(&self.live_dir, &self.id, IndexAction::Apply)?;
+        }
         Ok(())
     }
 
     pub fn restore(&self, root: &Path, vault: &dyn CredentialVault) -> Result<()> {
         self.require_prepared("restore")?;
+        #[cfg(target_os = "macos")]
+        self.check_open_history_files()?;
         let backup_dir = self.backup_dir(root);
         let mut errors = Vec::new();
+        for index in &self.indexes {
+            if let Err(error) = index.run(&self.live_dir, &self.id, IndexAction::Restore) {
+                errors.push(error.to_string());
+            }
+        }
         for rewrite in self.rewrites.iter().rev() {
             let result = apply_rewrite(&self.live_dir, rewrite, false);
             if let Err(error) = result {
@@ -371,6 +366,39 @@ impl SwitchJournal {
         self.cleanup_committed(root, vault)
     }
 
+    #[cfg(target_os = "macos")]
+    fn check_open_history_files(&self) -> Result<()> {
+        let mut paths = Vec::new();
+        for rewrite in &self.rewrites {
+            let path = safe_child(&self.live_dir, &rewrite.relative)?;
+            if existing_regular_file(&path)? {
+                paths.push(path);
+            }
+        }
+        for batch in paths.chunks(128) {
+            // System lsof checks a batch in one process scan. Only PIDs are
+            // requested; native paths and process details stay out of errors.
+            let result = std::process::Command::new("/usr/sbin/lsof")
+                .args(["-nP", "-t", "--"])
+                .args(batch)
+                .output()
+                .map_err(|error| Error::io("cannot check for open native history files", error))?;
+            if !result.stdout.is_empty() {
+                return Err(Error::new(
+                    ErrorCode::MixProcessStillRunning,
+                    "native history is open in another client; finish that session and retry",
+                ));
+            }
+            if result.status.code() != Some(1) || !result.stderr.is_empty() {
+                return Err(Error::new(
+                    ErrorCode::MixLocalFailure,
+                    "could not verify that native history files are closed",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn finish_recovery(self, root: &Path, vault: &dyn CredentialVault) -> Result<()> {
         if self.is_cleanup_pending() {
             return self.cleanup_finalized(root, vault);
@@ -407,6 +435,13 @@ impl SwitchJournal {
             .err()
             .into_iter()
             .collect::<Vec<_>>();
+        if self.is_committed() {
+            for index in &self.indexes {
+                if let Err(error) = index.run(&self.live_dir, &self.id, IndexAction::Forget) {
+                    errors.push(error);
+                }
+            }
+        }
         if let Err(error) = remove_backup_dir(root, &self.backup_dir(root)) {
             errors.push(error);
         }
@@ -496,10 +531,17 @@ fn validate_journal(root: &Path, journal: &SwitchJournal) -> Result<()> {
     {
         return Err(invalid_journal());
     }
+    let mut indexes = BTreeSet::new();
+    for index in &journal.indexes {
+        if !DATABASES.contains(&index.relative.as_str()) || !indexes.insert(index.relative.as_str())
+        {
+            return Err(invalid_journal());
+        }
+    }
     let mut file_names = BTreeSet::new();
     for mutation in &journal.files {
         crate::fs::safe_relative(&mutation.relative).map_err(|_| invalid_journal())?;
-        if !file_names.insert(&mutation.relative) {
+        if indexes.contains(mutation.relative.as_str()) || !file_names.insert(&mutation.relative) {
             return Err(invalid_journal());
         }
         if let Some(path) = &mutation.target {
@@ -518,7 +560,10 @@ fn validate_journal(root: &Path, journal: &SwitchJournal) -> Result<()> {
     let mut secret_names = BTreeSet::new();
     for mutation in &journal.secrets {
         crate::fs::safe_relative(&mutation.relative).map_err(|_| invalid_journal())?;
-        if file_names.contains(&mutation.relative) || !secret_names.insert(&mutation.relative) {
+        if indexes.contains(mutation.relative.as_str())
+            || file_names.contains(&mutation.relative)
+            || !secret_names.insert(&mutation.relative)
+        {
             return Err(invalid_journal());
         }
     }
@@ -530,6 +575,7 @@ fn validate_journal(root: &Path, journal: &SwitchJournal) -> Result<()> {
             || rewrite.to.is_empty()
             || rewrite.to.len() > 256
             || rewrite.from == rewrite.to
+            || indexes.contains(rewrite.relative.as_str())
             || file_names.contains(&rewrite.relative)
             || secret_names.contains(&rewrite.relative)
             || !rewrite_files.insert(rewrite.relative.clone())
@@ -740,40 +786,256 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn large_sidecar_is_backed_up_and_recovered_after_journal_reload() {
+    fn reopened_journal_restores_only_its_own_thread_fields() {
+        use rusqlite::Connection;
+        for commit in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let live = root.path().join("live");
+            fs::create_dir(&live).unwrap();
+            let db = Connection::open(live.join("state_5.sqlite")).unwrap();
+            db.execute_batch("PRAGMA journal_mode=WAL;
+                CREATE TABLE threads(id TEXT PRIMARY KEY, model_provider TEXT, model TEXT, reasoning_effort TEXT, title TEXT);
+                INSERT INTO threads VALUES ('a','old','model','none','first'), ('b',NULL,'model','none','second'),
+                    ('c','old','model','none','third'), ('d','old','model','none','fourth')").unwrap();
+            let index =
+                CodexIndexUpdate::plan(&db, "state_5.sqlite", "new", Some(("model", Some("high"))))
+                    .unwrap()
+                    .unwrap();
+            let vault = MemoryVault::default();
+            let target = Profile::default();
+            let journal = SwitchJournal::prepare(
+                root.path(),
+                SwitchPlan {
+                    app: "codex",
+                    live_dir: &live,
+                    from_name: None,
+                    from: None,
+                    to_name: "target",
+                    to: &target,
+                    file_overrides: BTreeMap::new(),
+                    indexes: vec![index],
+                    file_rewrites: Vec::new(),
+                    restart_required: false,
+                },
+                &vault,
+            )
+            .unwrap();
+            // Another native connection can commit new work after planning.
+            db.execute_batch(
+                "INSERT INTO threads VALUES ('early','other','model','low','early');
+                BEGIN; SELECT * FROM threads;",
+            )
+            .unwrap();
+            journal.apply(&vault).unwrap();
+            let provider = |id: &str| {
+                db.query_row(
+                    "SELECT model_provider FROM threads WHERE id=?1",
+                    [id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .unwrap()
+            };
+            assert_eq!(provider("a").as_deref(), Some("old"));
+            db.execute_batch("COMMIT").unwrap();
+            assert_eq!(provider("a").as_deref(), Some("new"));
+            assert_eq!(provider("early").as_deref(), Some("new"));
+            db.execute_batch(
+                "UPDATE threads SET title='edited' WHERE id='a';
+                UPDATE threads SET model_provider='external', reasoning_effort='max' WHERE id='c';
+                DELETE FROM threads WHERE id='d';
+                INSERT INTO threads VALUES ('late','external','model','low','late')",
+            )
+            .unwrap();
+            drop(journal);
+            let pending = SwitchJournal::load(root.path()).unwrap().unwrap();
+            if commit {
+                pending.commit(root.path(), &vault).unwrap();
+            } else {
+                pending.finish_recovery(root.path(), &vault).unwrap();
+            }
+            assert_eq!(
+                provider("early").as_deref(),
+                Some(if commit { "new" } else { "other" })
+            );
+            assert_eq!(provider("b").as_deref(), commit.then_some("new"));
+            assert_eq!(provider("c").as_deref(), Some("external"));
+            assert_eq!(provider("late").as_deref(), Some("external"));
+            let row: (String, String) = db
+                .query_row(
+                    "SELECT reasoning_effort,title FROM threads WHERE id='a'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                row,
+                (if commit { "high" } else { "none" }.into(), "edited".into())
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT reasoning_effort FROM threads WHERE id='c'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+                "max"
+            );
+            assert_eq!(
+                db.query_row("SELECT COUNT(*) FROM threads WHERE id='d'", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT COUNT(*) FROM sqlite_schema WHERE name GLOB 'mix_switch_*'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn a_busy_second_index_rolls_back_the_first_without_replacing_either_database() {
+        use rusqlite::Connection;
         let root = tempfile::tempdir().unwrap();
-        let live = root.path().join("live");
-        fs::create_dir_all(&live).unwrap();
-        let relative = "state_5.sqlite-wal";
-        let original = vec![0x5a; 17 * 1024 * 1024];
-        fs::write(live.join(relative), &original).unwrap();
+        let home = root.path().join("live");
+        fs::create_dir_all(home.join("sqlite")).unwrap();
+        let mut indexes = Vec::new();
+        let mut readers = Vec::new();
+        for relative in DATABASES {
+            let db = Connection::open(home.join(relative)).unwrap();
+            db.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                CREATE TABLE threads(id TEXT PRIMARY KEY, model_provider TEXT);
+                INSERT INTO threads VALUES ('id','original')",
+            )
+            .unwrap();
+            indexes.push(
+                CodexIndexUpdate::plan(&db, relative, "target", None)
+                    .unwrap()
+                    .unwrap(),
+            );
+            readers.push(db);
+        }
         let vault = MemoryVault::default();
         let target = Profile::default();
         let journal = SwitchJournal::prepare(
             root.path(),
             SwitchPlan {
                 app: "codex",
-                live_dir: &live,
+                live_dir: &home,
                 from_name: None,
                 from: None,
                 to_name: "target",
                 to: &target,
                 file_overrides: BTreeMap::new(),
-                file_removals: BTreeSet::from([relative.into()]),
+                indexes,
                 file_rewrites: Vec::new(),
                 restart_required: false,
             },
             &vault,
         )
         .unwrap();
-        journal.apply(&vault).unwrap();
-        assert!(!live.join(relative).exists());
+        readers[1]
+            .execute_batch("BEGIN IMMEDIATE; INSERT INTO threads VALUES ('new','external')")
+            .unwrap();
+        assert!(journal.apply(&vault).is_err());
+        assert_eq!(
+            readers[0]
+                .query_row(
+                    "SELECT model_provider FROM threads WHERE id='id'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+            "target"
+        );
         drop(journal);
-        let journal = SwitchJournal::load(root.path()).unwrap().unwrap();
+        SwitchJournal::load(root.path())
+            .unwrap()
+            .unwrap()
+            .finish_recovery(root.path(), &vault)
+            .unwrap();
+        readers[1].execute_batch("COMMIT").unwrap();
+        for reader in &readers {
+            assert_eq!(
+                reader
+                    .query_row(
+                        "SELECT model_provider FROM threads WHERE id='id'",
+                        [],
+                        |r| r.get::<_, String>(0)
+                    )
+                    .unwrap(),
+                "original"
+            );
+        }
+        assert_eq!(
+            readers[1]
+                .query_row(
+                    "SELECT model_provider FROM threads WHERE id='new'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+            "external"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn an_open_transcript_blocks_switch_and_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let live = root.path().join("live");
+        fs::create_dir(&live).unwrap();
+        let transcript = live.join("rollout.jsonl");
+        fs::write(&transcript, b"old body").unwrap();
+        let target = Profile::default();
+        let vault = MemoryVault::default();
+        let prepare = || {
+            SwitchJournal::prepare(
+                root.path(),
+                SwitchPlan {
+                    app: "codex",
+                    live_dir: &live,
+                    from_name: None,
+                    from: None,
+                    to_name: "target",
+                    to: &target,
+                    file_overrides: BTreeMap::new(),
+                    indexes: Vec::new(),
+                    file_rewrites: vec![FileTokenRewrite {
+                        relative: "rollout.jsonl".into(),
+                        offset: 0,
+                        from: b"old".to_vec(),
+                        to: b"new".to_vec(),
+                    }],
+                    restart_required: false,
+                },
+                &vault,
+            )
+        };
+        let reader = fs::File::open(&transcript).unwrap();
+        assert_eq!(
+            prepare().unwrap_err().code,
+            ErrorCode::MixProcessStillRunning
+        );
+        assert!(!SwitchJournal::path(root.path()).exists());
+        drop(reader);
+        let journal = prepare().unwrap();
+        journal.apply(&vault).unwrap();
+        let reader = fs::File::open(&transcript).unwrap();
+        assert_eq!(
+            journal.restore(root.path(), &vault).unwrap_err().code,
+            ErrorCode::MixProcessStillRunning
+        );
+        assert_eq!(fs::read(&transcript).unwrap(), b"new body");
+        drop(reader);
         journal.restore(root.path(), &vault).unwrap();
-        assert_eq!(fs::read(live.join(relative)).unwrap(), original);
-        journal.cleanup_after_restore(root.path(), &vault).unwrap();
-        assert!(SwitchJournal::load(root.path()).unwrap().is_none());
+        assert_eq!(fs::read(transcript).unwrap(), b"old body");
     }
 
     #[test]
@@ -838,7 +1100,7 @@ mod tests {
                 to_name: "new",
                 to: &target,
                 file_overrides: BTreeMap::new(),
-                file_removals: BTreeSet::new(),
+                indexes: Vec::new(),
                 file_rewrites: Vec::new(),
                 restart_required: false,
             },
@@ -881,7 +1143,7 @@ mod tests {
                 to_name: "target",
                 to: &target,
                 file_overrides: BTreeMap::new(),
-                file_removals: BTreeSet::new(),
+                indexes: Vec::new(),
                 file_rewrites: Vec::new(),
                 restart_required: false,
             },
@@ -929,7 +1191,7 @@ mod tests {
                 to_name: "target",
                 to: &target,
                 file_overrides: BTreeMap::new(),
-                file_removals: BTreeSet::new(),
+                indexes: Vec::new(),
                 file_rewrites: Vec::new(),
                 restart_required: false,
             },
@@ -976,7 +1238,7 @@ mod tests {
                 to_name: "target",
                 to: &target,
                 file_overrides: BTreeMap::new(),
-                file_removals: BTreeSet::new(),
+                indexes: Vec::new(),
                 file_rewrites: Vec::new(),
                 restart_required: false,
             },
@@ -1036,7 +1298,7 @@ mod tests {
                         .into_iter()
                         .map(|payload| ("config.toml".into(), payload))
                         .collect(),
-                    file_removals: BTreeSet::new(),
+                    indexes: Vec::new(),
                     file_rewrites: Vec::new(),
                     restart_required: false,
                 },
@@ -1069,8 +1331,8 @@ mod tests {
                 from: None,
                 to_name: "new",
                 to: &target,
-                file_overrides: BTreeMap::new(),
-                file_removals: BTreeSet::from(["config.toml".into()]),
+                file_overrides: BTreeMap::from([("config.toml".into(), b"new".to_vec())]),
+                indexes: Vec::new(),
                 file_rewrites: vec![FileTokenRewrite {
                     relative: "config.toml".into(),
                     offset: 0,
@@ -1115,7 +1377,7 @@ mod tests {
                 to_name: "new",
                 to: &target,
                 file_overrides: BTreeMap::new(),
-                file_removals: BTreeSet::new(),
+                indexes: Vec::new(),
                 file_rewrites: Vec::new(),
                 restart_required: false,
             },
@@ -1151,7 +1413,7 @@ mod tests {
                 to_name: "new",
                 to: &target,
                 file_overrides: BTreeMap::new(),
-                file_removals: BTreeSet::new(),
+                indexes: Vec::new(),
                 file_rewrites: Vec::new(),
                 restart_required: false,
             },
@@ -1185,7 +1447,7 @@ mod tests {
                 to_name: "new",
                 to: &target,
                 file_overrides: BTreeMap::new(),
-                file_removals: BTreeSet::new(),
+                indexes: Vec::new(),
                 file_rewrites: Vec::new(),
                 restart_required: false,
             },
@@ -1227,7 +1489,7 @@ mod tests {
                 to_name: "new",
                 to: &target,
                 file_overrides: BTreeMap::new(),
-                file_removals: BTreeSet::new(),
+                indexes: Vec::new(),
                 file_rewrites: Vec::new(),
                 restart_required: false,
             },
@@ -1271,7 +1533,7 @@ mod tests {
                 to_name: "target",
                 to: &target,
                 file_overrides: BTreeMap::new(),
-                file_removals: BTreeSet::new(),
+                indexes: Vec::new(),
                 file_rewrites: Vec::new(),
                 restart_required: false,
             },

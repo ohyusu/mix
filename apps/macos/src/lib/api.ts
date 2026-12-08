@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 
 type ControlPlane = { base_url: string; token?: string | null };
 
@@ -15,10 +15,8 @@ export class ApiError extends Error {
 }
 
 const localHosts = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
-const isLocalWeb = (window.location.protocol === "http:" || window.location.protocol === "https:")
-  && localHosts.has(window.location.hostname)
-  && Boolean(window.location.port)
-  && window.location.port !== "1420";
+const isLocalWeb = !isTauri() && (window.location.protocol === "http:" || window.location.protocol === "https:")
+  && localHosts.has(window.location.hostname);
 
 const LOCAL_WEB_TOKEN_KEY = "mix.local-web-token";
 let localWebToken = isLocalWeb ? sessionStorage.getItem(LOCAL_WEB_TOKEN_KEY) : null;
@@ -76,7 +74,7 @@ export async function request<T = unknown>(path: string, options?: RequestInit):
           ? body as Record<string, unknown>
           : {};
         const code = typeof errorBody.code === "string" ? errorBody.code : "MIX_REQUEST_FAILED";
-        if (isLocalWeb && code === "MIX_AUTH_REQUIRED") {
+        if (isLocalWeb && code === "MIX_AUTH_REQUIRED" && localWebToken === connection.token) {
           localWebToken = null;
           sessionStorage.removeItem(LOCAL_WEB_TOKEN_KEY);
         }

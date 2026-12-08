@@ -1,3 +1,4 @@
+use crate::codex_index::{plan_updates, CodexIndexUpdate};
 use crate::fs::{atomic_write, read_bounded, safe_child, shell_quote};
 use crate::model::is_environment_variable_name;
 #[cfg(target_os = "macos")]
@@ -11,7 +12,6 @@ use crate::{
     Result, SecretRef, Session, SessionCatalogSource, SessionProjectSource, SessionRecoveryReason,
 };
 use base64::Engine;
-use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -163,7 +163,7 @@ pub struct AccountEnrollmentPlan {
 #[derive(Default)]
 pub struct SwitchProjection {
     pub files: BTreeMap<String, Vec<u8>>,
-    pub removals: BTreeSet<String>,
+    pub indexes: Vec<CodexIndexUpdate>,
     pub rewrites: Vec<FileTokenRewrite>,
 }
 
@@ -381,6 +381,8 @@ impl CodexAdapter {
     }
 }
 
+const CODEX_SESSION_ROOTS: &[&str] = &["sessions", "archived_sessions"];
+
 impl Adapter for CodexAdapter {
     fn descriptor(&self) -> AdapterDescriptor {
         AdapterDescriptor {
@@ -389,7 +391,7 @@ impl Adapter for CodexAdapter {
             label: "Codex",
             default_home: ".codex",
             default_command: &["codex"],
-            session_roots: &["sessions", "archived_sessions"],
+            session_roots: CODEX_SESSION_ROOTS,
             import_files: &[],
             profile_category: ProfileCategory::Account,
             profile_prefix: "account",
@@ -923,15 +925,15 @@ impl GlobalAccountProjection for CodexAdapter {
         client: &ClientConfig,
         target: &Profile,
     ) -> Result<SwitchProjection> {
-        let mut files = self.materialized_files(client, target)?;
-        let provider = codex_profile_provider(target)?.id;
-        let history_overrides = codex_history_database_overrides(client, &provider)?;
-        let history_replacements = history_overrides.keys().cloned().collect::<BTreeSet<_>>();
-        files.extend(history_overrides);
+        let config = codex_materialized_document(client, target)?;
+        let provider = provider_from_toml(&config);
         Ok(SwitchProjection {
-            files,
-            removals: codex_history_sidecar_removals(client, &history_replacements),
-            rewrites: codex_history_rollout_rewrites(client, &provider)?,
+            files: BTreeMap::from([(
+                "config.toml".into(),
+                encode_codex_config(&config)?.into_bytes(),
+            )]),
+            indexes: plan_updates(&client.live_dir, &provider.id, codex_resume_effort(&config))?,
+            rewrites: codex_history_rollout_rewrites(client, &provider.id)?,
         })
     }
 
@@ -964,6 +966,7 @@ const CODEX_ACCOUNT_OVERLAY_KEYS: &[&str] = &[
     "model_catalog_json",
     "model_context_window",
     "model_provider",
+    "model_reasoning_effort",
     "model_reasoning_summary",
     "model_supports_reasoning_summaries",
     "model_verbosity",
@@ -974,11 +977,7 @@ const CODEX_ACCOUNT_OVERLAY_KEYS: &[&str] = &[
 
 pub(crate) fn read_codex_config(path: &Path) -> Result<toml::Table> {
     let document = if path.exists() {
-        let payload = read_bounded(path, 2 * 1024 * 1024, "cannot read Codex config")?;
-        let text = std::str::from_utf8(&payload)
-            .map_err(|_| Error::invalid("Codex config.toml is not valid UTF-8"))?;
-        toml::from_str::<toml::Table>(text)
-            .map_err(|error| Error::invalid(format!("invalid Codex config.toml: {error}")))?
+        read_toml(path)?
     } else {
         toml::Table::new()
     };
@@ -986,7 +985,25 @@ pub(crate) fn read_codex_config(path: &Path) -> Result<toml::Table> {
     Ok(document)
 }
 
-fn codex_account_overlay(document: &toml::Table) -> toml::Table {
+fn official_astra_model(document: &toml::Table) -> Option<&str> {
+    document
+        .get("model")?
+        .as_str()
+        .filter(|model| *model == "gpt-6.2-astra" && provider_from_toml(document).official)
+}
+
+fn codex_resume_effort(config: &toml::Table) -> Option<(&str, Option<&str>)> {
+    official_astra_model(config).map(|model| {
+        (
+            model,
+            config
+                .get("model_reasoning_effort")
+                .and_then(toml::Value::as_str),
+        )
+    })
+}
+
+fn codex_raw_account_overlay(document: &toml::Table) -> toml::Table {
     let mut profile = CODEX_ACCOUNT_OVERLAY_KEYS
         .iter()
         .filter_map(|key| {
@@ -1012,6 +1029,19 @@ fn codex_account_overlay(document: &toml::Table) -> toml::Table {
                 definition.clone(),
             )])),
         );
+    }
+    profile
+}
+
+fn codex_account_overlay(document: &toml::Table) -> toml::Table {
+    let mut profile = codex_raw_account_overlay(document);
+    if official_astra_model(&profile).is_some()
+        && profile
+            .get("model_reasoning_effort")
+            .and_then(toml::Value::as_str)
+            == Some("none")
+    {
+        profile.remove("model_reasoning_effort");
     }
     profile
 }
@@ -1059,6 +1089,10 @@ pub(crate) fn codex_materialized_config(
     client: &ClientConfig,
     profile: &Profile,
 ) -> Result<Vec<u8>> {
+    Ok(encode_codex_config(&codex_materialized_document(client, profile)?)?.into_bytes())
+}
+
+fn codex_materialized_document(client: &ClientConfig, profile: &Profile) -> Result<toml::Table> {
     let mut document = read_codex_config(&client.live_dir.join("config.toml"))?;
     for key in CODEX_ACCOUNT_OVERLAY_KEYS {
         document.remove(*key);
@@ -1098,311 +1132,15 @@ pub(crate) fn codex_materialized_config(
             document.insert(key, value);
         }
     }
-    normalize_codex_reasoning_effort(&mut document);
     document.insert(
         "cli_auth_credentials_store".into(),
         toml::Value::String("file".into()),
     );
     validate_codex_config(&document)?;
-    Ok(encode_codex_config(&document)?.into_bytes())
+    Ok(document)
 }
 
-const GPT_62_SUPPORTED_REASONING_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-
-fn normalize_codex_reasoning_effort(document: &mut toml::Table) {
-    let model = document.get("model").and_then(toml::Value::as_str);
-    if !model.is_some_and(|value| value.starts_with("gpt-6.2-")) {
-        return;
-    }
-    let supported = document
-        .get("model_reasoning_effort")
-        .and_then(toml::Value::as_str)
-        .is_some_and(|value| GPT_62_SUPPORTED_REASONING_EFFORTS.contains(&value));
-    if !supported {
-        document.insert(
-            "model_reasoning_effort".into(),
-            toml::Value::String("medium".into()),
-        );
-    }
-}
-
-#[cfg(test)]
-mod reasoning_effort_tests {
-    use super::normalize_codex_reasoning_effort;
-
-    fn custom_provider(document: &mut toml::Table) {
-        let mut gateway = toml::Table::new();
-        gateway.insert(
-            "base_url".into(),
-            toml::Value::String("https://gateway.example/v1".into()),
-        );
-        let mut providers = toml::Table::new();
-        providers.insert("gateway".into(), toml::Value::Table(gateway));
-        document.insert(
-            "model_provider".into(),
-            toml::Value::String("gateway".into()),
-        );
-        document.insert("model_providers".into(), toml::Value::Table(providers));
-    }
-
-    #[test]
-    fn codex_reasoning_effort_accepts_current_model_values_only() {
-        for value in ["low", "medium", "high", "xhigh", "max"] {
-            let mut document = toml::Table::from_iter([
-                ("model".into(), toml::Value::String("gpt-6.2-astra".into())),
-                (
-                    "model_reasoning_effort".into(),
-                    toml::Value::String(value.into()),
-                ),
-            ]);
-            custom_provider(&mut document);
-            normalize_codex_reasoning_effort(&mut document);
-            assert_eq!(document["model_reasoning_effort"].as_str(), Some(value));
-        }
-        for value in ["none", "ultra", "", "invalid"] {
-            let mut document = toml::Table::from_iter([
-                ("model".into(), toml::Value::String("gpt-6.2-astra".into())),
-                (
-                    "model_reasoning_effort".into(),
-                    toml::Value::String(value.into()),
-                ),
-            ]);
-            custom_provider(&mut document);
-            normalize_codex_reasoning_effort(&mut document);
-            assert_eq!(document["model_reasoning_effort"].as_str(), Some("medium"));
-        }
-        let mut other_model = toml::Table::from_iter([
-            ("model".into(), toml::Value::String("gpt-6-astra".into())),
-            (
-                "model_reasoning_effort".into(),
-                toml::Value::String("ultra".into()),
-            ),
-        ]);
-        normalize_codex_reasoning_effort(&mut other_model);
-        assert_eq!(
-            other_model["model_reasoning_effort"].as_str(),
-            Some("ultra")
-        );
-        let mut official_model = toml::Table::from_iter([
-            ("model".into(), toml::Value::String("gpt-6.2-astra".into())),
-            (
-                "model_reasoning_effort".into(),
-                toml::Value::String("none".into()),
-            ),
-        ]);
-        normalize_codex_reasoning_effort(&mut official_model);
-        assert_eq!(
-            official_model["model_reasoning_effort"].as_str(),
-            Some("medium")
-        );
-    }
-}
-
-const CODEX_HISTORY_DATABASES: &[&str] = &["state_5.sqlite", "sqlite/state_5.sqlite"];
-const CODEX_HISTORY_SIDECARS: &[&str] = &["-wal", "-shm", "-journal"];
 const CODEX_HISTORY_PREFIX_BYTES: usize = 64 * 1024;
-const CODEX_HISTORY_DATABASE_BYTES: u64 = 128 * 1024 * 1024;
-
-fn codex_history_database_paths(client: &ClientConfig) -> Vec<(&'static str, PathBuf)> {
-    CODEX_HISTORY_DATABASES
-        .iter()
-        .copied()
-        .map(|relative| (relative, client.live_dir.join(relative)))
-        .collect()
-}
-
-fn sqlite_error(context: &str, error: rusqlite::Error) -> Error {
-    Error::new(ErrorCode::MixLocalFailure, format!("{context}: {error}"))
-}
-
-fn is_unusable_history_database(error: &rusqlite::Error) -> bool {
-    matches!(
-        error,
-        rusqlite::Error::SqliteFailure(sqlite_error, _)
-            if matches!(
-                sqlite_error.code,
-                rusqlite::ffi::ErrorCode::DatabaseCorrupt
-                    | rusqlite::ffi::ErrorCode::NotADatabase
-                    | rusqlite::ffi::ErrorCode::SchemaChanged
-            )
-    )
-}
-
-fn open_codex_history_database(path: &Path, context: &str) -> Result<Option<Connection>> {
-    // WAL databases can outlive their -wal/-shm files after the client exits.
-    // SQLite needs write access to recreate those files even for SELECT/backup.
-    // Do not create missing databases, or allow SQL writes to the live history;
-    // provider updates are applied to the staged database by the switch journal.
-    // Existing WAL files may contain uncheckpointed data. Keep those reads
-    // read-only so staging cannot checkpoint or truncate the live sidecar.
-    let wal = path.with_file_name(format!(
-        "{}-wal",
-        path.file_name().unwrap_or_default().to_string_lossy()
-    ));
-    let flags = match fs::symlink_metadata(wal) {
-        Ok(_) => OpenFlags::SQLITE_OPEN_READ_ONLY,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-        }
-        Err(error) => return Err(Error::io("cannot inspect Codex state journal", error)),
-    };
-    match Connection::open_with_flags(path, flags) {
-        Ok(connection) => {
-            connection
-                .pragma_update(None, "query_only", true)
-                .map_err(|error| sqlite_error(context, error))?;
-            Ok(Some(connection))
-        }
-        Err(error) if is_unusable_history_database(&error) => Ok(None),
-        Err(error) => Err(sqlite_error(context, error)),
-    }
-}
-
-fn codex_history_columns(connection: &Connection) -> Result<Option<BTreeSet<String>>> {
-    let has_threads: bool = match connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'threads')",
-        [],
-        |row| row.get(0),
-    ) {
-        Ok(value) => value,
-        Err(error) if is_unusable_history_database(&error) => return Ok(None),
-        Err(error) => {
-            return Err(sqlite_error(
-                "cannot inspect Codex state database schema",
-                error,
-            ));
-        }
-    };
-    if !has_threads {
-        return Ok(None);
-    }
-    let columns =
-        match connection
-            .prepare("PRAGMA table_info(threads)")
-            .and_then(|mut statement| {
-                statement
-                    .query_map([], |row| row.get::<_, String>(1))?
-                    .collect::<rusqlite::Result<BTreeSet<_>>>()
-            }) {
-            Ok(columns) => columns,
-            Err(error) if is_unusable_history_database(&error) => return Ok(None),
-            Err(error) => return Err(sqlite_error("cannot inspect Codex thread schema", error)),
-        };
-    if !columns.contains("model_provider") {
-        return Ok(None);
-    }
-    Ok(Some(columns))
-}
-
-fn codex_history_database_overrides(
-    client: &ClientConfig,
-    target_provider: &str,
-) -> Result<BTreeMap<String, Vec<u8>>> {
-    let mut overrides = BTreeMap::new();
-    for (relative, source) in codex_history_database_paths(client) {
-        let metadata = match fs::symlink_metadata(&source) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(Error::io("cannot inspect Codex state database", error)),
-        };
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(Error::invalid("Codex state database is not a regular file"));
-        }
-
-        let temporary = tempfile::tempdir()
-            .map_err(|error| Error::io("cannot create Codex state database staging area", error))?;
-        let staged = temporary.path().join("state_5.sqlite");
-        let Some(source_connection) =
-            open_codex_history_database(&source, "cannot open Codex state database")?
-        else {
-            continue;
-        };
-        source_connection
-            .busy_timeout(Duration::from_secs(2))
-            .map_err(|error| sqlite_error("cannot configure Codex state database", error))?;
-        if let Err(error) = source_connection.backup(
-            rusqlite::MAIN_DB,
-            &staged,
-            None::<fn(rusqlite::backup::Progress)>,
-        ) {
-            if is_unusable_history_database(&error) {
-                continue;
-            }
-            return Err(sqlite_error("cannot stage Codex state database", error));
-        }
-        drop(source_connection);
-
-        let mut staged_connection = match Connection::open(&staged) {
-            Ok(connection) => connection,
-            Err(error) if is_unusable_history_database(&error) => continue,
-            Err(error) => {
-                return Err(sqlite_error(
-                    "cannot open staged Codex state database",
-                    error,
-                ));
-            }
-        };
-        let Some(_) = codex_history_columns(&staged_connection)? else {
-            continue;
-        };
-        let needs_update: bool = match staged_connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM threads WHERE model_provider IS NULL OR model_provider != ?1)",
-                [target_provider],
-                |row| row.get(0),
-            ) {
-                Ok(value) => value,
-                Err(error) if is_unusable_history_database(&error) => continue,
-                Err(error) => {
-                    return Err(sqlite_error("cannot inspect Codex thread providers", error));
-                }
-            };
-        if !needs_update {
-            continue;
-        }
-        staged_connection
-            .execute_batch("PRAGMA journal_mode = DELETE;")
-            .map_err(|error| sqlite_error("cannot prepare staged Codex state database", error))?;
-        let transaction = staged_connection
-            .transaction()
-            .map_err(|error| sqlite_error("cannot begin Codex state database update", error))?;
-        transaction
-            .execute(
-                "UPDATE threads SET model_provider = ?1 WHERE model_provider IS NULL OR model_provider != ?1",
-                [target_provider],
-            )
-            .map_err(|error| sqlite_error("cannot update Codex thread providers", error))?;
-        transaction
-            .commit()
-            .map_err(|error| sqlite_error("cannot commit Codex thread providers", error))?;
-        drop(staged_connection);
-
-        let payload = read_bounded(
-            &staged,
-            CODEX_HISTORY_DATABASE_BYTES,
-            "staged Codex state database",
-        )?;
-        overrides.insert(relative.to_owned(), payload);
-    }
-    Ok(overrides)
-}
-
-fn codex_history_sidecar_removals(
-    client: &ClientConfig,
-    replaced_databases: &BTreeSet<String>,
-) -> BTreeSet<String> {
-    codex_history_database_paths(client)
-        .into_iter()
-        .filter(|(relative, _)| replaced_databases.contains(*relative))
-        .flat_map(|(relative, path)| {
-            CODEX_HISTORY_SIDECARS.iter().filter_map(move |suffix| {
-                let sidecar = format!("{relative}{suffix}");
-                path.with_file_name(format!("{}{}", path.file_name()?.to_string_lossy(), suffix))
-                    .is_file()
-                    .then_some(sidecar)
-            })
-        })
-        .collect()
-}
 
 fn read_first_line(path: &Path) -> Result<Vec<u8>> {
     let mut options = OpenOptions::new();
@@ -1465,63 +1203,78 @@ fn codex_history_rollout_rewrites(
     client: &ClientConfig,
     target_provider: &str,
 ) -> Result<Vec<FileTokenRewrite>> {
-    let mut paths = BTreeSet::new();
-    for (_, database) in codex_history_database_paths(client) {
-        if !database.is_file() {
-            continue;
-        }
-        let Some(connection) =
-            open_codex_history_database(&database, "cannot read Codex state database")?
-        else {
-            continue;
-        };
-        let Some(columns) = codex_history_columns(&connection)? else {
-            continue;
-        };
-        if !columns.contains("rollout_path") {
-            continue;
-        }
-        let mut statement =
-            match connection.prepare("SELECT rollout_path FROM threads WHERE rollout_path != ''") {
-                Ok(statement) => statement,
-                Err(error) if is_unusable_history_database(&error) => continue,
-                Err(error) => return Err(sqlite_error("cannot read Codex rollout paths", error)),
+    let mut paths = crate::codex_index::rollout_paths(&client.live_dir)?;
+    // Codex can resume a rollout by ID before it indexes the file. Its
+    // first metadata record must already agree with the selected provider.
+    for directory in CODEX_SESSION_ROOTS {
+        let entries = WalkDir::new(client.live_dir.join(directory)).follow_root_links(false);
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error)
+                    if error
+                        .io_error()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    continue
+                }
+                Err(error) => {
+                    return Err(Error::io(
+                        "cannot enumerate native Codex history",
+                        error.into(),
+                    ))
+                }
             };
-        let rows = match statement.query_map([], |row| row.get::<_, String>(0)) {
-            Ok(rows) => rows,
-            Err(error) if is_unusable_history_database(&error) => continue,
-            Err(error) => return Err(sqlite_error("cannot enumerate Codex rollouts", error)),
-        };
-        for row in rows {
-            let raw = row.map_err(|error| sqlite_error("cannot read Codex rollout path", error))?;
-            let path = PathBuf::from(raw);
-            paths.insert(if path.is_absolute() {
-                path
-            } else {
-                client.live_dir.join(path)
-            });
+            if entry.file_type().is_file()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
+            {
+                paths.insert(entry.into_path());
+            }
         }
     }
-
-    let mut rewrites = Vec::new();
-    let mut seen = BTreeSet::new();
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let home = fs::canonicalize(&client.live_dir)
+        .map_err(|error| Error::io("cannot resolve Codex home", error))?;
+    let mut relatives = BTreeSet::new();
     for path in paths {
-        let relative_path = path.strip_prefix(&client.live_dir).map_err(|_| {
-            Error::new(
-                ErrorCode::MixUnsupported,
-                format!(
-                    "Codex thread references a rollout outside its native home: {}",
-                    path.display()
-                ),
-            )
-        })?;
+        // The index and the registered home can use different spellings of
+        // the same directory (e.g. /var and /private/var on macOS).
+        let relative_path = path
+            .strip_prefix(&client.live_dir)
+            .ok()
+            .or_else(|| path.strip_prefix(&home).ok())
+            .or_else(|| {
+                path.ancestors().skip(1).find_map(|parent| {
+                    (fs::canonicalize(parent).ok().as_ref() == Some(&home))
+                        .then(|| path.strip_prefix(parent).ok())
+                        .flatten()
+                })
+            })
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::MixUnsupported,
+                    format!(
+                        "Codex thread references a rollout outside its native home: {}",
+                        path.display()
+                    ),
+                )
+            })?;
         let relative = relative_path.to_str().ok_or_else(|| {
             Error::new(
                 ErrorCode::MixUnsupported,
                 format!("Codex rollout path is not valid UTF-8: {}", path.display()),
             )
         })?;
-        let safe_path = safe_child(&client.live_dir, relative)?;
+        relatives.insert(relative.to_owned());
+    }
+    let mut rewrites = Vec::new();
+    for relative in relatives {
+        let safe_path = safe_child(&client.live_dir, &relative)?;
         if !safe_path.is_file() {
             // A deleted or pruned native rollout must not block an account
             // switch. The SQLite row is still rebound; session discovery
@@ -1553,12 +1306,8 @@ fn codex_history_rollout_rewrites(
         let Some((offset, token)) = model_provider_token(&line, current) else {
             continue;
         };
-        let key = (relative.to_owned(), offset as u64);
-        if !seen.insert(key) {
-            continue;
-        }
         rewrites.push(FileTokenRewrite {
-            relative: relative.to_owned(),
+            relative,
             offset: offset as u64,
             from: token.to_vec(),
             to: serde_json::to_vec(target_provider)?,
@@ -1575,38 +1324,20 @@ fn trim_json_line(line: &[u8]) -> &[u8] {
     &line[..end]
 }
 
-fn verify_codex_history_projection(client: &ClientConfig, target_provider: &str) -> Result<()> {
-    for (relative, database) in codex_history_database_paths(client) {
-        if !database.exists() {
-            continue;
-        }
-        let Some(connection) =
-            open_codex_history_database(&database, "cannot verify Codex state database")?
-        else {
-            continue;
-        };
-        let Some(_) = codex_history_columns(&connection)? else {
-            continue;
-        };
-        let mismatched: i64 = match connection.query_row(
-            "SELECT COUNT(*) FROM threads WHERE model_provider IS NULL OR model_provider != ?1",
-            [target_provider],
-            |row| row.get(0),
-        ) {
-            Ok(value) => value,
-            Err(error) if is_unusable_history_database(&error) => continue,
-            Err(error) => {
-                return Err(sqlite_error("cannot verify Codex thread providers", error));
-            }
-        };
-        if mismatched != 0 {
-            return Err(Error::new(
-                ErrorCode::MixSwitchVerificationFailed,
-                format!(
-                    "Codex state database still contains {mismatched} old provider rows: {relative}"
-                ),
-            ));
-        }
+fn verify_codex_history_projection(client: &ClientConfig, config: &toml::Table) -> Result<()> {
+    let provider = provider_from_toml(config);
+    let target_provider = provider.id.as_str();
+    if !plan_updates(
+        &client.live_dir,
+        target_provider,
+        codex_resume_effort(config),
+    )?
+    .is_empty()
+    {
+        return Err(Error::new(
+            ErrorCode::MixSwitchVerificationFailed,
+            "Codex thread index still contains a mismatched Provider or reasoning effort",
+        ));
     }
     if !codex_history_rollout_rewrites(client, target_provider)?.is_empty() {
         return Err(Error::new(
@@ -2180,7 +1911,7 @@ pub(crate) fn merge_codex_credential(
     }
     // A timestamp is not a token-generation identifier. Native clients can
     // rotate credentials within the same timestamp (or keep last_refresh).
-    // On a tie the observed native document wins, as in the original script.
+    // On a tie the observed native document wins.
     vault.set(reference, &serde_json::to_vec(live)?)
 }
 
@@ -2202,9 +1933,9 @@ fn codex_refresh_time(document: &Value) -> Option<chrono::DateTime<chrono::Fixed
         .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
 }
 
-pub(crate) fn verify_live_projection(client: &ClientConfig, target: &Profile) -> Result<()> {
+fn verify_codex_account(client: &ClientConfig, target: &Profile) -> Result<toml::Table> {
     let live_overlay =
-        codex_account_overlay(&read_codex_config(&client.live_dir.join("config.toml"))?);
+        codex_raw_account_overlay(&read_codex_config(&client.live_dir.join("config.toml"))?);
     let target_config = target
         .files
         .get("config.toml")
@@ -2233,9 +1964,11 @@ pub(crate) fn verify_live_projection(client: &ClientConfig, target: &Profile) ->
             "the projected Codex login does not match the target account",
         ));
     }
-    let provider = codex_profile_provider(target)?.id;
-    verify_codex_history_projection(client, &provider)?;
-    Ok(())
+    Ok(target_overlay)
+}
+
+pub(crate) fn verify_live_projection(client: &ClientConfig, target: &Profile) -> Result<()> {
+    verify_codex_history_projection(client, &verify_codex_account(client, target)?)
 }
 
 fn verify_managed_codex_credential(target: &Profile, vault: &dyn CredentialVault) -> Result<()> {
@@ -2251,14 +1984,17 @@ fn verify_stable_codex_projection(client: &ClientConfig, target: &Profile) -> Re
     }
     // Require two seconds of stable credentials and routing after startup.
     // Desktop projects and preferences belong to the client, not this check.
-    for _ in 0..10 {
+    for sample in 1..=10 {
         thread::sleep(Duration::from_millis(200));
-        verify_live_projection(client, target).map_err(|error| {
+        let overlay = verify_codex_account(client, target).map_err(|error| {
             Error::new(
                 ErrorCode::MixSwitchVerificationFailed,
                 format!("Codex replaced the target account after restart: {error}"),
             )
         })?;
+        if sample == 10 {
+            verify_codex_history_projection(client, &overlay)?;
+        }
     }
     Ok(())
 }
@@ -2641,11 +2377,15 @@ fn read_toml(path: &Path) -> Result<toml::Table> {
             "client config is not valid UTF-8",
         )
     })?;
-    toml::from_str(text).map_err(|error| {
-        Error::new(
-            ErrorCode::MixValidationError,
-            format!("invalid client TOML: {error}"),
-        )
+    toml::from_str(text).map_err(|error: toml::de::Error| {
+        // The parser's Display includes the input line, which may contain credentials.
+        let line = error.span().map_or(1, |span| {
+            1 + text.as_bytes()[..span.start]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count()
+        });
+        Error::invalid(format!("invalid client TOML at line {line}"))
     })
 }
 
@@ -3044,7 +2784,7 @@ fn rollout_sessions(app: &str, client: &ClientConfig, query: Option<&str>) -> Re
     let mut seen = HashSet::new();
     let mut scanned_bytes = 0_u64;
     let mut candidates = Vec::new();
-    for relative in ["sessions", "archived_sessions"] {
+    for relative in CODEX_SESSION_ROOTS {
         let directory = root.join(relative);
         if !directory.is_dir() {
             continue;
@@ -3468,6 +3208,8 @@ fn resume_command(variable: &str, state_dir: &Path, argv: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codex_index::{open_codex_history_database, DATABASES};
+    use rusqlite::Connection;
 
     fn test_jwt(account_id: &str) -> String {
         let claims = serde_json::json!({
@@ -4265,6 +4007,30 @@ mod tests {
     }
 
     #[test]
+    fn only_the_official_astra_overlay_discards_an_explicit_none() {
+        for (route, model, expected) in [
+            ("", "gpt-6.2-astra", None),
+            (
+                "openai_base_url = 'https://gateway.example/v1'",
+                "gpt-6.2-astra",
+                Some("none"),
+            ),
+            ("", "other-model", Some("none")),
+        ] {
+            let config = toml::from_str(&format!(
+                "model = '{model}'\nmodel_reasoning_effort = 'none'\n{route}"
+            ))
+            .unwrap();
+            assert_eq!(
+                codex_account_overlay(&config)
+                    .get("model_reasoning_effort")
+                    .and_then(toml::Value::as_str),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn an_openai_route_with_a_custom_endpoint_is_not_official() {
         let built_in = toml::Table::new();
         let overridden = toml::from_str::<toml::Table>(
@@ -4312,7 +4078,7 @@ mod tests {
         let connection = Connection::open(&database).unwrap();
         connection
             .execute_batch(
-                "CREATE TABLE threads (rollout_path TEXT NOT NULL, model_provider TEXT);
+                "CREATE TABLE threads (id TEXT PRIMARY KEY NOT NULL DEFAULT (hex(randomblob(16))), rollout_path TEXT NOT NULL, model_provider TEXT);
                  CREATE TABLE preserved_content (payload BLOB);
                  INSERT INTO preserved_content VALUES (zeroblob(18 * 1024 * 1024));",
             )
@@ -4325,8 +4091,6 @@ mod tests {
             .unwrap();
         drop(connection);
         assert!(fs::metadata(&database).unwrap().len() > 16 * 1024 * 1024);
-        let original_database = fs::read(&database).unwrap();
-        fs::write(live.join("state_5.sqlite-wal"), b"sidecar").unwrap();
 
         let client = ClientConfig {
             adapter: AdapterKind::Codex,
@@ -4358,7 +4122,7 @@ mod tests {
         };
         let projection = CodexAdapter.switch_projection(&client, &target).unwrap();
         assert!(projection.files.contains_key("config.toml"));
-        assert!(projection.files.contains_key("state_5.sqlite"));
+        assert_eq!(projection.indexes.len(), 1);
         assert_eq!(projection.rewrites.len(), 1);
         assert_eq!(projection.rewrites[0].from, br#""op\u0065nai""#);
         assert_eq!(projection.rewrites[0].to, b"\"enterprise-gateway\"");
@@ -4373,7 +4137,7 @@ mod tests {
                 to_name: "target",
                 to: &target,
                 file_overrides: projection.files,
-                file_removals: projection.removals,
+                indexes: projection.indexes,
                 file_rewrites: projection.rewrites,
                 restart_required: false,
             },
@@ -4396,6 +4160,7 @@ mod tests {
             )
             .unwrap();
         assert!(preserved);
+        drop(connection);
         assert!(!live.join("state_5.sqlite-wal").exists());
         let switched = fs::read(&rollout).unwrap();
         assert!(String::from_utf8(switched.clone())
@@ -4414,13 +4179,33 @@ mod tests {
             .query_row("SELECT model_provider FROM threads", [], |row| row.get(0))
             .unwrap();
         assert_eq!(provider, "openai");
-        assert_eq!(fs::read(&database).unwrap(), original_database);
         assert_eq!(fs::read(&rollout).unwrap(), original);
-        assert_eq!(
-            fs::read(live.join("state_5.sqlite-wal")).unwrap(),
-            b"sidecar"
-        );
         journal.cleanup_after_restore(root.path(), &vault).unwrap();
+    }
+
+    #[test]
+    fn verification_rejects_reintroduced_thread_effort_on_the_official_route() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Connection::open(root.path().join("state_5.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY, model_provider TEXT, model TEXT, reasoning_effort TEXT);
+            INSERT INTO threads VALUES ('id','openai','gpt-6.2-astra','none')").unwrap();
+        let client = ClientConfig {
+            adapter: AdapterKind::Codex,
+            live_dir: root.path().into(),
+            active_profile: None,
+            profiles: BTreeMap::new(),
+            run: crate::RunSpec::default(),
+        };
+        let config = toml::from_str("model='gpt-6.2-astra'").unwrap();
+        assert_eq!(
+            verify_codex_history_projection(&client, &config)
+                .unwrap_err()
+                .code,
+            ErrorCode::MixSwitchVerificationFailed
+        );
+        db.execute("UPDATE threads SET reasoning_effort='high'", [])
+            .unwrap();
+        verify_codex_history_projection(&client, &config).unwrap();
     }
 
     #[test]
@@ -4433,15 +4218,16 @@ mod tests {
             profiles: BTreeMap::new(),
             run: crate::RunSpec::default(),
         };
-        for (relative, database) in codex_history_database_paths(&client) {
+        for relative in DATABASES {
+            let database = client.live_dir.join(relative);
             fs::create_dir_all(database.parent().unwrap()).unwrap();
             let seed = database.with_extension("seed");
             let connection = Connection::open(&seed).unwrap();
             connection
                 .execute_batch(
                     "PRAGMA journal_mode = WAL;
-                 CREATE TABLE threads (rollout_path TEXT, model_provider TEXT);
-                 INSERT INTO threads VALUES ('', 'openai');
+                 CREATE TABLE threads (id TEXT PRIMARY KEY NOT NULL DEFAULT (hex(randomblob(16))), rollout_path TEXT, model_provider TEXT);
+                 INSERT INTO threads (rollout_path,model_provider) VALUES ('', 'openai');
                  PRAGMA wal_checkpoint(TRUNCATE);",
                 )
                 .unwrap();
@@ -4453,15 +4239,15 @@ mod tests {
         }
 
         // Switching between two official accounts still reads the history.
-        assert!(codex_history_database_overrides(&client, "openai")
+        assert!(plan_updates(&client.live_dir, "openai", None)
             .unwrap()
             .is_empty());
         assert!(codex_history_rollout_rewrites(&client, "openai")
             .unwrap()
             .is_empty());
-        verify_codex_history_projection(&client, "openai").unwrap();
+        verify_codex_history_projection(&client, &toml::Table::new()).unwrap();
         // Changing the route must update both supported database locations.
-        let overrides = codex_history_database_overrides(&client, "custom").unwrap();
+        let overrides = plan_updates(&client.live_dir, "custom", None).unwrap();
         assert_eq!(overrides.len(), 2);
     }
 
@@ -4474,9 +4260,9 @@ mod tests {
             .execute_batch(
                 "PRAGMA journal_mode = WAL;
              PRAGMA wal_autocheckpoint = 0;
-             CREATE TABLE threads (rollout_path TEXT, model_provider TEXT);
+             CREATE TABLE threads (id TEXT PRIMARY KEY NOT NULL DEFAULT (hex(randomblob(16))), rollout_path TEXT, model_provider TEXT);
              PRAGMA wal_checkpoint(TRUNCATE);
-             INSERT INTO threads VALUES ('', 'openai');",
+             INSERT INTO threads (rollout_path,model_provider) VALUES ('', 'openai');",
             )
             .unwrap();
         let wal = root.path().join("state_5.sqlite-wal");
@@ -4490,17 +4276,8 @@ mod tests {
             profiles: BTreeMap::new(),
             run: crate::RunSpec::default(),
         };
-        let overrides = codex_history_database_overrides(&client, "custom").unwrap();
-        let staged = root.path().join("staged.sqlite");
-        fs::write(&staged, &overrides["state_5.sqlite"]).unwrap();
-        let staged = Connection::open(staged).unwrap();
-        assert_eq!(
-            staged
-                .query_row("SELECT model_provider FROM threads", [], |row| row
-                    .get::<_, String>(0))
-                .unwrap(),
-            "custom"
-        );
+        let overrides = plan_updates(&client.live_dir, "custom", None).unwrap();
+        assert_eq!(overrides.len(), 1);
         assert_eq!(fs::read(&database).unwrap(), original_database);
         assert_eq!(fs::read(&wal).unwrap(), original_wal);
 
@@ -4521,7 +4298,7 @@ mod tests {
         let connection = Connection::open(&database).unwrap();
         connection
             .execute_batch(
-                "CREATE TABLE threads (rollout_path TEXT NOT NULL, model_provider TEXT);",
+                "CREATE TABLE threads (id TEXT PRIMARY KEY NOT NULL DEFAULT (hex(randomblob(16))), rollout_path TEXT NOT NULL, model_provider TEXT);",
             )
             .unwrap();
         connection
@@ -4541,13 +4318,69 @@ mod tests {
             profiles: BTreeMap::new(),
             run: crate::RunSpec::default(),
         };
-        let overrides = codex_history_database_overrides(&client, "openai").unwrap();
+        let overrides = plan_updates(&client.live_dir, "openai", None).unwrap();
         assert!(overrides.is_empty());
-        assert!(
-            codex_history_sidecar_removals(&client, &overrides.keys().cloned().collect(),)
-                .is_empty()
-        );
         assert!(sidecar.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn codex_rollout_index_accepts_aliases_of_the_home_parent_only_once() {
+        let root = tempfile::tempdir().unwrap();
+        let native = root.path().join("native");
+        let alias = root.path().join("alias");
+        let home = native.join("home");
+        fs::create_dir_all(&home).unwrap();
+        std::os::unix::fs::symlink(&native, &alias).unwrap();
+        let relative = "rollout.jsonl";
+        fs::write(
+            home.join(relative),
+            br#"{"type":"session_meta","payload":{"model_provider":"custom"}}"#,
+        )
+        .unwrap();
+        let db = Connection::open(home.join("state_5.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE threads (rollout_path TEXT, model_provider TEXT)")
+            .unwrap();
+        for path in [
+            home.canonicalize().unwrap().join(relative),
+            alias.join("home").join(relative),
+            PathBuf::from(relative),
+        ] {
+            db.execute(
+                "INSERT INTO threads VALUES (?1, 'custom')",
+                [path.to_str().unwrap()],
+            )
+            .unwrap();
+        }
+        for live_dir in [alias.join("home"), home] {
+            let client = ClientConfig {
+                adapter: AdapterKind::Codex,
+                live_dir,
+                active_profile: None,
+                profiles: BTreeMap::new(),
+                run: crate::RunSpec::default(),
+            };
+            let rewrites = codex_history_rollout_rewrites(&client, "openai").unwrap();
+            assert_eq!(rewrites.len(), 1);
+            assert_eq!(rewrites[0].relative, relative);
+            let outside = root.path().join("outside.jsonl");
+            db.execute(
+                "INSERT INTO threads VALUES (?1, 'custom')",
+                [outside.to_str().unwrap()],
+            )
+            .unwrap();
+            assert_eq!(
+                codex_history_rollout_rewrites(&client, "openai")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::MixUnsupported
+            );
+            db.execute(
+                "DELETE FROM threads WHERE rollout_path = ?1",
+                [outside.to_str().unwrap()],
+            )
+            .unwrap();
+        }
     }
 
     #[test]
@@ -4559,7 +4392,7 @@ mod tests {
         let connection = Connection::open(&database).unwrap();
         connection
             .execute_batch(
-                "CREATE TABLE threads (rollout_path TEXT NOT NULL, model_provider TEXT);",
+                "CREATE TABLE threads (id TEXT PRIMARY KEY NOT NULL DEFAULT (hex(randomblob(16))), rollout_path TEXT NOT NULL, model_provider TEXT);",
             )
             .unwrap();
         connection
@@ -4607,13 +4440,13 @@ mod tests {
             run: crate::RunSpec::default(),
         };
 
-        assert!(codex_history_database_overrides(&client, "openai")
+        assert!(plan_updates(&client.live_dir, "openai", None)
             .unwrap()
             .is_empty());
         assert!(codex_history_rollout_rewrites(&client, "openai")
             .unwrap()
             .is_empty());
-        verify_codex_history_projection(&client, "openai").unwrap();
+        verify_codex_history_projection(&client, &toml::Table::new()).unwrap();
     }
 
     #[test]
@@ -4633,13 +4466,13 @@ mod tests {
             run: crate::RunSpec::default(),
         };
 
-        assert!(codex_history_database_overrides(&client, "openai")
+        assert!(plan_updates(&client.live_dir, "openai", None)
             .unwrap()
             .is_empty());
         assert!(codex_history_rollout_rewrites(&client, "openai")
             .unwrap()
             .is_empty());
-        verify_codex_history_projection(&client, "openai").unwrap();
+        verify_codex_history_projection(&client, &toml::Table::new()).unwrap();
         assert_eq!(fs::read(&database).unwrap(), original);
     }
 
@@ -4882,6 +4715,20 @@ mod tests {
                 .code,
             ErrorCode::MixValidationError
         );
+    }
+
+    #[test]
+    fn invalid_native_config_errors_locate_the_line_without_echoing_credentials() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        fs::write(
+            &path,
+            "model='test'\napi_key='SYNTHETIC_PRIVATE_VALUE' trailing\n",
+        )
+        .unwrap();
+        let error = read_codex_config(&path).unwrap_err();
+        assert_eq!(error.code, ErrorCode::MixValidationError);
+        assert_eq!(error.to_string(), "invalid client TOML at line 2");
     }
 
     #[test]

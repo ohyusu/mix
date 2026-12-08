@@ -1,9 +1,9 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { writeText as writeNativeClipboardText } from "@tauri-apps/plugin-clipboard-manager";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri as isDesktopShell } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-type TauriWindow = Window & { __TAURI_INTERNALS__?: unknown };
+export { isDesktopShell };
 export type UpdaterCapability = { enabled: boolean; automatic_checks: boolean };
 export type TrayState = {
   language: "zh" | "en";
@@ -19,10 +19,6 @@ export type TrayState = {
 export type TrayAction =
   | { kind: "view"; view: "sessions" }
   | { kind: "switch"; app: string; profile: string };
-
-export function isDesktopShell(): boolean {
-  return Boolean((window as TauriWindow).__TAURI_INTERNALS__);
-}
 
 export async function pickDirectory(title: string, defaultPath?: string): Promise<string | null> {
   if (!isDesktopShell()) return null;

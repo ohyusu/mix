@@ -61,8 +61,8 @@ const snapshot: Snapshot = {
       identity: { email: "personal@example.com", plan: "personal", suffix: "A1B2C3" },
     },
     profiles: [
-      { name: "personal", label: "Personal", managed_account: true, has_credentials: true, auth_strategy: "local-file", file_count: 1, secret_count: 1 },
-      { name: "team", label: "Team", managed_account: true, has_credentials: true, auth_strategy: "local-file", file_count: 1, secret_count: 1 },
+      { id: "personal-id", name: "personal", label: "Personal", managed_account: true, has_credentials: true, auth_strategy: "local-file", file_count: 1, secret_count: 1 },
+      { id: "team-id", name: "team", label: "Team", managed_account: true, has_credentials: true, auth_strategy: "local-file", file_count: 1, secret_count: 1 },
     ],
   }],
   workspaces: [{ id: "/example/home/payments", name: "Payments", path: "/example/home/payments", bindings: { codex: "team" }, exists: true }],
@@ -400,7 +400,10 @@ describe("Mix product shell", () => {
 
   it("shows a warning when switching back succeeds but the client cannot reopen", async () => {
     const withActivity = structuredClone(snapshot);
-    withActivity.activity = [{ id: "switch-1", kind: "switch", app: "codex", from_profile: "team", to_profile: "personal" }];
+    withActivity.activity = [
+      { id: "switch-1", kind: "switch", app: "codex", from_profile: "team", from_profile_id: "team-id", to_profile: "personal" },
+      { id: "switch-2", kind: "switch", app: "codex", from_profile: "team", from_profile_id: "removed-id", to_profile: "personal" },
+    ];
     mocks.request.mockImplementation(async (path: string) => {
       if (path === "/api/state") return structuredClone(withActivity);
       if (path === "/api/discovery") return [];
@@ -416,7 +419,7 @@ describe("Mix product shell", () => {
     await user.click(screen.getByRole("button", { name: "切回" }));
     const dialog = await screen.findByRole("dialog");
     await user.click(within(dialog).getByRole("button", { name: "确认切回" }));
-    expect(await screen.findByText(/已切回并创建新备份 · 操作已生效，但需要处理/)).toBeTruthy();
+    expect(await screen.findByText(/已切回账号 · 操作已生效，但需要处理/)).toBeTruthy();
   });
 
   it("paginates the native catalog and searches beyond the first session page", async () => {
@@ -442,7 +445,8 @@ describe("Mix product shell", () => {
       if (path === "/api/state") return structuredClone(snapshot);
       if (path === "/api/discovery") return [];
       if (path.includes("query=Archived%20STRASSE%20customer")) return [structuredClone(archived)];
-      if (path.includes("offset=200")) return [structuredClone(archived)];
+      if (path.includes("offset=200")) return structuredClone([...firstPage, pageProbe]);
+      if (path.includes("offset=400")) return [structuredClone(archived)];
       if (path.startsWith("/api/sessions")) return structuredClone([...firstPage, pageProbe]);
       throw new Error(`Unexpected API path: ${path}`);
     });
@@ -453,6 +457,8 @@ describe("Mix product shell", () => {
     await user.click(screen.getByRole("button", { name: "会话" }));
     expect(await screen.findByText("已加载 200 个会话")).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "加载更多会话" }));
+    await waitFor(() => expect(mocks.request.mock.calls.some(([path]) => String(path).includes("offset=200"))).toBe(true));
+    await user.click(await screen.findByRole("button", { name: "加载更多会话" }));
     expect(await screen.findByText("已加载 201 个会话")).toBeTruthy();
     expect(screen.getByText("Archived Straße customer migration")).toBeTruthy();
 
@@ -1185,9 +1191,9 @@ describe("Mix product shell", () => {
       current_profile: active,
     };
     accounts.apps[0].profiles = [
-      { name: "account-1", label: "alpha@example.com", managed_account: true, has_credentials: true, auth_strategy: "local-file", file_count: 1, secret_count: 1, provider: { id: "openai", name: "OpenAI", official: true } },
-      { name: "account-2", label: "Partner Gateway", managed_account: true, has_credentials: true, auth_strategy: "local-file", file_count: 1, secret_count: 1, provider: { id: "custom", name: "Partner Gateway", official: false } },
-      { name: "account-3", label: "beta@example.com", managed_account: true, has_credentials: true, auth_strategy: "local-file", file_count: 1, secret_count: 1, provider: { id: "openai", name: "OpenAI", official: true } },
+      { id: "account-1-id", name: "account-1", label: "alpha@example.com", managed_account: true, has_credentials: true, auth_strategy: "local-file", file_count: 1, secret_count: 1, provider: { id: "openai", name: "OpenAI", official: true } },
+      { id: "account-2-id", name: "account-2", label: "Partner Gateway", managed_account: true, has_credentials: true, auth_strategy: "local-file", file_count: 1, secret_count: 1, provider: { id: "custom", name: "Partner Gateway", official: false } },
+      { id: "account-3-id", name: "account-3", label: "beta@example.com", managed_account: true, has_credentials: true, auth_strategy: "local-file", file_count: 1, secret_count: 1, provider: { id: "openai", name: "OpenAI", official: true } },
     ];
     mocks.request.mockImplementation(async (path: string, init?: RequestInit) => {
       if (path === "/api/state") return structuredClone(accounts);
@@ -1258,11 +1264,13 @@ describe("Mix product shell", () => {
   });
 
   it("directs an incomplete rollback cleanup to recovery without exposing backend text", async () => {
+    const state = structuredClone(snapshot);
     mocks.request.mockImplementation(async (path: string, init?: RequestInit) => {
-      if (path === "/api/state") return structuredClone(snapshot);
+      if (path === "/api/state") return structuredClone(state);
       if (path === "/api/discovery") return [];
       if (path.startsWith("/api/sessions")) return [];
       if (path === "/api/switch" && init?.method === "POST") {
+        state.recovery.interrupted_switch = { required: true, status: "cleanup_pending" };
         throw new ApiError("private backend path", "MIX_SWITCH_ROLLED_BACK", {
           cause_code: "MIX_LOCAL_FAILURE",
           cleanup_pending: true,
@@ -1278,7 +1286,8 @@ describe("Mix product shell", () => {
     const teamRow = screen.getAllByRole("article").find((row) => row.textContent?.includes("Team"));
     await user.click(within(teamRow as HTMLElement).getByRole("button", { name: "切换到此账号" }));
 
-    const alert = await screen.findByRole("alert");
+    const alert = await screen.findByText(/临时恢复数据尚未清理/);
+    expect(await screen.findByRole("button", { name: "清理已完成切换" })).toBeTruthy();
     expect(alert.textContent).toContain("临时恢复数据尚未清理");
     expect(alert.textContent).toContain("当前已恢复为“Personal”");
     expect(alert.textContent).not.toContain("private backend path");
@@ -1526,6 +1535,10 @@ describe("Mix product shell", () => {
   });
 
   it("removes an active account only after selecting a safe replacement", async () => {
+    const normalRequest = mocks.request.getMockImplementation()!;
+    mocks.request.mockImplementation((path, init) => path === "/api/switch"
+      ? Promise.resolve({ status: "switched", warning: "client startup could not be confirmed" })
+      : normalRequest(path, init));
     const user = userEvent.setup();
     render(<App/>);
     await waitForAccountsPage();
@@ -1544,6 +1557,7 @@ describe("Mix product shell", () => {
     expect(JSON.parse(String((deleteCall?.[1] as RequestInit).body))).toMatchObject({ app: "codex", profile: "personal", detach_workspaces: true });
     expect(JSON.parse(String((deleteCall?.[1] as RequestInit).body))).not.toHaveProperty("allow_active");
     expect(await screen.findByRole("status")).toHaveProperty("textContent", expect.stringContaining("账号已从 Mix 移除"));
+    expect(screen.getByRole("status").textContent).toContain("替代账号");
   });
 
   it("removes an active Claude environment without sending Codex history options", async () => {
@@ -1629,7 +1643,7 @@ describe("Mix product shell", () => {
     mixed.apps[0].profiles[0].has_credentials = false;
     mixed.apps[0].profiles[0].auth_strategy = "configuration";
     mixed.apps[0].profiles.push({
-      name: "staging", label: "Staging",
+      id: "staging-id", name: "staging", label: "Staging",
       managed_account: false, has_credentials: false, auth_strategy: "configuration",
       file_count: 1, secret_count: 0,
     });

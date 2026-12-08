@@ -9,6 +9,7 @@ const zh = {
     "切换前账号和配置已恢复，但临时恢复数据尚未清理。请先在活动与恢复中完成清理。",
   credentialTooLargeError:
     "登录凭证超过 2 MiB 安全上限。Mix 没有写入截断数据，请检查客户端登录文件是否异常。",
+  projectAccountMismatch: "当前账号或环境与项目绑定不一致，请切换后重试。",
   resourceConflictError:
     "该账号、环境或客户端当前仍在使用或已被项目绑定。请先解除关联或选择替代项，再重试。",
   savedAccountsAndEnvironments: "已添加的账号与环境",
@@ -71,7 +72,7 @@ const zh = {
   projectNotOpenedAfterSwitch: "账号已切换，但项目尚未打开：{reason}",
   recheckAccountStatus: "重新检查",
   clientStillRunningError:
-    "客户端仍在运行，Mix 已停止操作且没有改写任何文件。请关闭客户端后重试。",
+    "客户端或独立终端仍在使用相关文件。请先完成正在运行的任务，关闭占用文件的客户端后重试。",
   switchRolledBackError:
     "切换未完成，Mix 已自动恢复切换前的账号、配置和 Provider 元数据；会话正文、ID 和位置未被改写。",
   switchRecoveryRequiredError:
@@ -192,7 +193,6 @@ const zh = {
   switchApplied: "全局配置切换",
   switchFailed: "账号切换失败",
   localOperation: "本机操作",
-  backupCreated: "已创建备份",
   switchBack: "切回",
   noActivityTitle: "还没有活动",
   noActivityDetail: "环境启动、账号添加、同步和切换会按时间记录在这里。",
@@ -389,6 +389,7 @@ const zh = {
   profileEdited: "环境信息已更新，原生历史未改动",
   accountRemoved: "账号已从 Mix 移除，原生历史仍保留",
   environmentRemoved: "环境已移除，原生历史仍保留",
+  replacementSwitchWarning: "切换替代账号时有部分操作未完成",
   accountRemovedWithWarning:
     "账号已移除，原生历史仍保留；本地凭证清理未完全完成",
   environmentRemovedWithWarning:
@@ -401,7 +402,7 @@ const zh = {
   profileCreated: "环境已创建",
   workspaceCreated: "工作区已添加",
   runLaunched: "已在 Terminal 中启动隔离环境",
-  switchBackCompleted: "已切回并创建新备份",
+  switchBackCompleted: "已切回账号",
   invalidBinding: "每一行都必须使用 NAME=VALUE 格式",
   invalidSecret: "本地凭证引用必须使用 SERVICE/ACCOUNT",
   unknownError: "操作没有完成",
@@ -483,6 +484,7 @@ const en: Record<keyof typeof zh, string> = {
     "The previous account and configuration were restored, but temporary recovery data still needs cleanup. Finish cleanup in Activity & recovery first.",
   credentialTooLargeError:
     "The login exceeds the 2 MiB safety limit. Mix did not write truncated data; check whether the client's login file is abnormal.",
+  projectAccountMismatch: "Switch to the account or environment bound to this project and try again.",
   resourceConflictError:
     "This account, environment, or client is still active or bound to a project. Remove the binding or choose a replacement, then retry.",
   savedAccountsAndEnvironments: "Added accounts & environments",
@@ -549,7 +551,7 @@ const en: Record<keyof typeof zh, string> = {
     "Account switched, but the project was not opened: {reason}",
   recheckAccountStatus: "Check again",
   clientStillRunningError:
-    "The client is still running, so Mix stopped without changing any files. Close the client and retry.",
+    "A client or terminal session is still using these files. Finish the running task, close that client, and retry.",
   switchRolledBackError:
     "The switch did not complete. Mix restored the previous account, configuration, and Provider metadata; session bodies, IDs, and locations were not rewritten.",
   switchRecoveryRequiredError:
@@ -684,7 +686,6 @@ const en: Record<keyof typeof zh, string> = {
   switchApplied: "Global configuration switched",
   switchFailed: "Account switch failed",
   localOperation: "Local operation",
-  backupCreated: "Backup created",
   switchBack: "Switch back",
   noActivityTitle: "No activity yet",
   noActivityDetail:
@@ -893,6 +894,7 @@ const en: Record<keyof typeof zh, string> = {
   profileEdited: "Environment updated; native history was untouched",
   accountRemoved: "Account removed from Mix; native history remains in place",
   environmentRemoved: "Environment removed; native history remains in place",
+  replacementSwitchWarning: "The replacement account is active, but its switch needs attention",
   accountRemovedWithWarning:
     "Account removed and native history kept, but local credential cleanup did not fully finish",
   environmentRemovedWithWarning:
@@ -906,7 +908,7 @@ const en: Record<keyof typeof zh, string> = {
   profileCreated: "Environment created",
   workspaceCreated: "Workspace added",
   runLaunched: "Isolated environment opened in Terminal",
-  switchBackCompleted: "Switched back and created a new backup",
+  switchBackCompleted: "Switched back to the previous account",
   invalidBinding: "Every line must use NAME=VALUE",
   invalidSecret: "Local credential references must use SERVICE/ACCOUNT",
   unknownError: "The operation did not complete",

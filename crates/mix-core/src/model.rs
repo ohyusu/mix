@@ -311,6 +311,7 @@ pub enum ClientIssueCode {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ProfileSnapshot {
+    pub id: String,
     pub name: String,
     pub label: String,
     pub display_label: String,
@@ -562,7 +563,6 @@ pub struct SwitchOutcome {
     pub app: String,
     pub from_profile: Option<String>,
     pub to_profile: String,
-    pub backup: String,
     pub stopped_pids: Vec<u32>,
     pub restarted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]

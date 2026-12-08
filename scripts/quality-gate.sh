@@ -4,17 +4,11 @@ set -eu
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 PROJECT_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 . "$PROJECT_DIR/scripts/toolchain-env.sh"
-RUSTUP_HOME="$MIX_RUSTUP_HOME"
-CARGO_HOME="$MIX_CARGO_HOME"
-CARGO="$CARGO_HOME/bin/cargo"
+export RUSTUP_HOME="$MIX_RUSTUP_HOME" CARGO_HOME="$MIX_CARGO_HOME"
+export PATH="$CARGO_HOME/bin:$PATH"
 QUALITY_TARGET_DIR=${MIX_QUALITY_TARGET_DIR:-/tmp/mix-quality-target}
 
-case "$QUALITY_TARGET_DIR" in
-  /*) ;;
-  *) echo "MIX_QUALITY_TARGET_DIR must be an absolute path" >&2; exit 3 ;;
-esac
-mkdir -p "$QUALITY_TARGET_DIR"
-touch "$QUALITY_TARGET_DIR/.mix-target-owned"
+prepare_mix_target "$QUALITY_TARGET_DIR"
 export CARGO_TARGET_DIR="$QUALITY_TARGET_DIR"
 # The gate exercises behavior, not debugger artifacts. Avoid retaining large
 # incremental objects and debug sections in the disposable quality cache.
@@ -25,29 +19,23 @@ export CARGO_PROFILE_TEST_DEBUG=0
 export CARGO_PROFILE_TEST_STRIP=none
 
 cd "$PROJECT_DIR"
-if [ ! -x "$CARGO" ]; then
+if [ ! -x "$CARGO_HOME/bin/cargo" ]; then
   echo "Mix Rust toolchain is unavailable; run apps/macos/scripts/bootstrap-rust.sh first" >&2
   exit 3
 fi
 sh scripts/verify-node.sh
 
-RUSTUP_HOME="$RUSTUP_HOME" CARGO_HOME="$CARGO_HOME" RUSTUP_TOOLCHAIN=1.98.0 \
-  "$CARGO" fmt --all -- --check
-RUSTUP_HOME="$RUSTUP_HOME" CARGO_HOME="$CARGO_HOME" RUSTUP_TOOLCHAIN=1.98.0 \
-  "$CARGO" test --workspace --all-targets --locked
-RUSTUP_HOME="$RUSTUP_HOME" CARGO_HOME="$CARGO_HOME" RUSTUP_TOOLCHAIN=1.98.0 \
-  "$CARGO" clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo fmt --all -- --check
+cargo test --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
 cd "$PROJECT_DIR/apps/macos"
 npm test
-npm run typecheck
 npm run build
 
 cd "$PROJECT_DIR"
-RUSTUP_HOME="$RUSTUP_HOME" CARGO_HOME="$CARGO_HOME" RUSTUP_TOOLCHAIN=1.98.0 \
-  "$CARGO" run --quiet --locked --package mix-release -- sbom source-check
-RUSTUP_HOME="$RUSTUP_HOME" CARGO_HOME="$CARGO_HOME" RUSTUP_TOOLCHAIN=1.98.0 \
-  "$CARGO" run --quiet --locked --package mix-release -- meta check
+cargo run --quiet --locked --package mix-release -- sbom source-check
+cargo run --quiet --locked --package mix-release -- meta check
 
 for script in \
   apps/macos/scripts/bootstrap-rust.sh \

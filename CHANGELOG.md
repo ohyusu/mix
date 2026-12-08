@@ -3,7 +3,34 @@
 All notable user-facing changes to Mix are documented here. Mix follows
 [Semantic Versioning](https://semver.org/) during the 0.x development series.
 
-## [Unreleased]
+## [0.1.13] - 2026-12-08
+
+### Fixed
+
+- A new switch preserves an interrupted transaction for explicit recovery.
+  Switching back from Activity checks that the original saved account still exists.
+- Codex session indexes can reference the same home through different filesystem paths.
+- Codex updates thread routing in place with SQLite transactions. Recovery preserves
+  concurrent sessions and unrelated edits. macOS checks for open transcripts before rewriting them.
+- Session pagination advances when a changing catalog returns overlapping pages.
+- Oversized local writes preserve the last readable configuration. Activity remains
+  readable when an entry fills the current log.
+- Switching Codex accounts restores the target's configured reasoning effort
+  together with its model, including explicit choices such as `ultra`.
+  An unset target uses Codex defaults. On official Astra routes the switch also
+  replaces a saved thread's `none` effort with the target's configured
+  effort or clears it to use the native default, without changing transcript contents.
+- Switching Providers also updates active and archived Codex rollouts that the
+  native client has not indexed yet, so they can still resume by thread ID.
+- Opening a bound project rechecks the native account after external switches.
+- A failed switch immediately refreshes recovery actions. Local Web reconnects
+  on any loopback port and keeps a fresh token if an older request fails.
+
+### Security
+
+- Invalid native TOML reports its line number without echoing credential-bearing text.
+- Updated the locked JSON parser, URL parser, and cookie dependency to versions
+  containing their upstream security fixes.
 
 ## [0.1.12] - 2026-12-08
 

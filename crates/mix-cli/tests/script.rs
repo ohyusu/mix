@@ -34,18 +34,27 @@ fn script_switches_accounts_through_the_real_cli_and_preserves_history() {
         ("Second", json!({"OPENAI_API_KEY":"fixture-Second"})),
     ];
     for (name, auth) in &logins {
-        std::fs::write(live.join("config.toml"), "model = \"test-model\"\n").unwrap();
+        let config = if *name == "Second" {
+            "model_provider='gateway'\n[model_providers.gateway]\nname='Fixture gateway'\nbase_url='https://gateway.example/v1'"
+        } else {
+            "model='test-model'"
+        };
+        std::fs::write(live.join("config.toml"), config).unwrap();
         std::fs::write(live.join("auth.json"), auth.to_string()).unwrap();
         service
             .capture_current_account("codex", None, Some(name))
             .unwrap();
     }
     let history = live.join("sessions/rollout-example.jsonl");
+    let archive = live.join("archived_sessions/rollout-archived.jsonl");
+    std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
     let transcript = concat!(
         "{\"type\":\"session_meta\",\"payload\":{\"id\":\"example\",\"model_provider\":\"openai\"}}\n",
         "{\"type\":\"event_msg\",\"payload\":{\"message\":\"keep this conversation\"}}\n"
     );
-    std::fs::write(&history, transcript).unwrap();
+    for path in [&history, &archive] {
+        std::fs::write(path, transcript.replace("openai", "old-provider")).unwrap();
+    }
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/switch-codex.sh");
     let desktop = live.join(".codex-global-state.json");
     let backup = live.join(".codex-global-state.json.bak");
@@ -97,7 +106,17 @@ fn script_switches_accounts_through_the_real_cli_and_preserves_history() {
                 &auth,
                 &logins.iter().find(|(label, _)| *label == name).unwrap().1
             );
-            assert_eq!(std::fs::read_to_string(&history).unwrap(), transcript);
+            let provider = if name == "Second" {
+                "gateway"
+            } else {
+                "openai"
+            };
+            for path in [&history, &archive] {
+                assert_eq!(
+                    std::fs::read_to_string(path).unwrap(),
+                    transcript.replace("openai", provider)
+                );
+            }
             assert_eq!(
                 std::fs::read_to_string(&desktop).ok().as_deref(),
                 native_state
