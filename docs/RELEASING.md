@@ -36,9 +36,9 @@ Set `MIX_LOCAL_OUTPUT_ROOT` to an absolute, non-symbolic-link directory when
 the copied App and DMG must be staged without replacing a running
 `.build/local-app/mix.app`; compilation still uses `CARGO_TARGET_DIR`.
 
-Release builds use signed update metadata only to check whether a new version
-exists. The shipped capability is check-only: download, install, and restart
-permissions are absent. Users install the notarized DMG from the official
+Release builds check the configured HTTPS manifest for a newer version. The
+release workflow verifies signatures on the referenced archives. The App has
+only the Tauri check permission and opens its built-in release page on request. Users install the notarized DMG from the official
 release page until a crash-safe macOS replacement transaction has separate
 acceptance evidence.
 
@@ -180,9 +180,8 @@ version.
 ## Updater key lifecycle
 
 Generate and back up the updater private key offline. Keep its password and
-backup in separately controlled locations. The App only checks signed metadata
-and directs users to the official notarized DMG; it has no download, install,
-or restart capability.
+backup in separately controlled locations. This key signs the updater archives
+in the release. Users install the notarized DMG from the official release page.
 
 For a planned key rotation while the old private key is still trusted, build
 one bridge release with the new public key in `MIX_UPDATER_PUBLIC_KEY`, keep
