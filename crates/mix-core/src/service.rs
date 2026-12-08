@@ -6127,6 +6127,7 @@ mod tests {
             live.join("config.toml"),
             r#"
 model = "current-model"
+model_reasoning_effort = "high"
 model_provider = "current"
 notify = ["current-notifier"]
 
@@ -6156,6 +6157,7 @@ trust_level = "trusted"
             &stored,
             r#"
 model = "target-model"
+model_reasoning_effort = "none"
 model_provider = "target"
 notify = ["stale-notifier"]
 
@@ -6192,6 +6194,7 @@ enabled = true
             toml::from_str::<toml::Table>(std::str::from_utf8(&effective).unwrap()).unwrap();
 
         assert_eq!(document["model"].as_str(), Some("target-model"));
+        assert_eq!(document["model_reasoning_effort"].as_str(), Some("high"));
         assert_eq!(document["model_provider"].as_str(), Some("target"));
         assert_eq!(
             document["cli_auth_credentials_store"].as_str(),

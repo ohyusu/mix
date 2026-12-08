@@ -964,7 +964,6 @@ const CODEX_ACCOUNT_OVERLAY_KEYS: &[&str] = &[
     "model_catalog_json",
     "model_context_window",
     "model_provider",
-    "model_reasoning_effort",
     "model_reasoning_summary",
     "model_supports_reasoning_summaries",
     "model_verbosity",
@@ -1065,7 +1064,6 @@ pub(crate) fn codex_materialized_config(
         document.remove(*key);
     }
     document.remove("cli_auth_credentials_store");
-
     let source = profile
         .files
         .get("config.toml")
@@ -1100,12 +1098,104 @@ pub(crate) fn codex_materialized_config(
             document.insert(key, value);
         }
     }
+    normalize_codex_reasoning_effort(&mut document);
     document.insert(
         "cli_auth_credentials_store".into(),
         toml::Value::String("file".into()),
     );
     validate_codex_config(&document)?;
     Ok(encode_codex_config(&document)?.into_bytes())
+}
+
+const GPT_62_SUPPORTED_REASONING_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+fn normalize_codex_reasoning_effort(document: &mut toml::Table) {
+    let model = document.get("model").and_then(toml::Value::as_str);
+    if !model.is_some_and(|value| value.starts_with("gpt-6.2-")) {
+        return;
+    }
+    let supported = document
+        .get("model_reasoning_effort")
+        .and_then(toml::Value::as_str)
+        .is_some_and(|value| GPT_62_SUPPORTED_REASONING_EFFORTS.contains(&value));
+    if !supported {
+        document.insert(
+            "model_reasoning_effort".into(),
+            toml::Value::String("medium".into()),
+        );
+    }
+}
+
+#[cfg(test)]
+mod reasoning_effort_tests {
+    use super::normalize_codex_reasoning_effort;
+
+    fn custom_provider(document: &mut toml::Table) {
+        let mut gateway = toml::Table::new();
+        gateway.insert(
+            "base_url".into(),
+            toml::Value::String("https://gateway.example/v1".into()),
+        );
+        let mut providers = toml::Table::new();
+        providers.insert("gateway".into(), toml::Value::Table(gateway));
+        document.insert(
+            "model_provider".into(),
+            toml::Value::String("gateway".into()),
+        );
+        document.insert("model_providers".into(), toml::Value::Table(providers));
+    }
+
+    #[test]
+    fn codex_reasoning_effort_accepts_current_model_values_only() {
+        for value in ["low", "medium", "high", "xhigh", "max"] {
+            let mut document = toml::Table::from_iter([
+                ("model".into(), toml::Value::String("gpt-6.2-astra".into())),
+                (
+                    "model_reasoning_effort".into(),
+                    toml::Value::String(value.into()),
+                ),
+            ]);
+            custom_provider(&mut document);
+            normalize_codex_reasoning_effort(&mut document);
+            assert_eq!(document["model_reasoning_effort"].as_str(), Some(value));
+        }
+        for value in ["none", "ultra", "", "invalid"] {
+            let mut document = toml::Table::from_iter([
+                ("model".into(), toml::Value::String("gpt-6.2-astra".into())),
+                (
+                    "model_reasoning_effort".into(),
+                    toml::Value::String(value.into()),
+                ),
+            ]);
+            custom_provider(&mut document);
+            normalize_codex_reasoning_effort(&mut document);
+            assert_eq!(document["model_reasoning_effort"].as_str(), Some("medium"));
+        }
+        let mut other_model = toml::Table::from_iter([
+            ("model".into(), toml::Value::String("gpt-6-astra".into())),
+            (
+                "model_reasoning_effort".into(),
+                toml::Value::String("ultra".into()),
+            ),
+        ]);
+        normalize_codex_reasoning_effort(&mut other_model);
+        assert_eq!(
+            other_model["model_reasoning_effort"].as_str(),
+            Some("ultra")
+        );
+        let mut official_model = toml::Table::from_iter([
+            ("model".into(), toml::Value::String("gpt-6.2-astra".into())),
+            (
+                "model_reasoning_effort".into(),
+                toml::Value::String("none".into()),
+            ),
+        ]);
+        normalize_codex_reasoning_effort(&mut official_model);
+        assert_eq!(
+            official_model["model_reasoning_effort"].as_str(),
+            Some("medium")
+        );
+    }
 }
 
 const CODEX_HISTORY_DATABASES: &[&str] = &["state_5.sqlite", "sqlite/state_5.sqlite"];

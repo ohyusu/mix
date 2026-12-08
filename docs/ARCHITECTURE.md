@@ -42,6 +42,11 @@ configuration is staged in the transaction backup directory before the live file
 changes, as are other target configuration files. A prepared transaction does
 not reread mutable profile files during application. Journals reject overlapping
 file, credential, and token mutations before any live state changes.
+Model reasoning effort remains shared with the live Codex configuration. Account
+overlays never project it, and materialization maps an unsupported GPT-6.2 value
+to `medium` before the client reads the file. This applies to official and
+custom Provider routes because the service endpoint, rather than the local model
+cache, determines the accepted values.
 This follows Codex's documented base-plus-overlay configuration model while
 avoiding a hidden dependency on a CLI-only `--profile` selector.
 Account capture and switch validation reject recognized literal

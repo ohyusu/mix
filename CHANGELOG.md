@@ -5,6 +5,15 @@ All notable user-facing changes to Mix are documented here. Mix follows
 
 ## [Unreleased]
 
+## [0.1.12] - 2026-12-08
+
+### Fixed
+
+- Codex account overlays no longer carry `model_reasoning_effort` between
+  accounts. Materializing a GPT-6.2 switch keeps a valid shared effort setting
+  and maps stale values such as `none` and `ultra` to `medium`, which the
+  current service accepts for both official and custom Provider routes.
+
 ## [0.1.11] - 2026-11-16
 
 ### Fixed
