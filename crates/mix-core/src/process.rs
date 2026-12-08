@@ -585,45 +585,33 @@ mod tests {
         let fixture = std::env::current_exe().unwrap();
         fs::copy(&fixture, &primary).unwrap();
         fs::copy(&fixture, &helper).unwrap();
-
         let mut primary_child = Command::new(&primary)
-            .args(["--exact", "process::tests::process_fixture", "--nocapture"])
-            .env("MIX_PROCESS_FIXTURE", "1")
+            .args(["--exact", "process::tests::shutdown_fixture"])
+            .env("MIX_SHUTDOWN_HELPER", &helper)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let controller = ProcessController::new(Some(ProcessSpec {
-            executable: Some(primary),
-            grace_seconds: 1,
-            ..ProcessSpec::default()
-        }));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while controller.matching_pids().unwrap().is_empty() && Instant::now() < deadline {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !helper.with_extension("ready").exists() {
+            assert!(primary_child.try_wait().unwrap().is_none() && Instant::now() < deadline);
             thread::sleep(Duration::from_millis(10));
         }
-
-        let respawned = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(200));
-            let mut child = Command::new(helper)
-                .args(["--exact", "process::tests::process_fixture", "--nocapture"])
-                .env("MIX_PROCESS_FIXTURE", "1")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap();
-            let pid = child.id();
-            child.wait().unwrap();
-            pid
-        });
-
+        let controller = ProcessController::new(Some(ProcessSpec {
+            executable: Some(primary),
+            grace_seconds: 2,
+            ..ProcessSpec::default()
+        }));
         let stopped = controller.stop().unwrap();
-        let helper_pid = respawned.join().unwrap();
+        primary_child.wait().unwrap();
+        let helper_pid: u32 = fs::read_to_string(helper.with_extension("pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
         assert!(stopped.contains(&primary_child.id()));
         assert!(stopped.contains(&helper_pid));
-        primary_child.wait().unwrap();
         assert!(controller.matching_pids().unwrap().is_empty());
     }
 
@@ -858,6 +846,36 @@ mod tests {
         assert!(!controller.ensure_active().unwrap());
         assert_eq!(std::fs::read_to_string(&activated).unwrap(), "activated");
         child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_fixture() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let Some(helper) = std::env::var_os("MIX_SHUTDOWN_HELPER").map(PathBuf::from) else {
+            return;
+        };
+        static STOPPING: AtomicBool = AtomicBool::new(false);
+        extern "C" fn on_term(_: libc::c_int) {
+            STOPPING.store(true, Ordering::Relaxed);
+        }
+        // This handler runs only inside the disposable primary process.
+        let previous =
+            unsafe { libc::signal(libc::SIGTERM, on_term as *const () as libc::sighandler_t) };
+        assert_ne!(previous, libc::SIG_ERR);
+        fs::write(helper.with_extension("ready"), b"").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !STOPPING.load(Ordering::Relaxed) {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let mut child = Command::new(&helper)
+            .args(["--exact", "process::tests::process_fixture"])
+            .env("MIX_PROCESS_FIXTURE", "1")
+            .spawn()
+            .unwrap();
+        fs::write(helper.with_extension("pid"), child.id().to_string()).unwrap();
         child.wait().unwrap();
     }
 
