@@ -123,9 +123,10 @@ Evidence / 证据：`<device, OS, architecture output, sanitized logs/screenshot
 
 Workflow check: `signed_update_and_failure_recovery`
 
-- [ ] Install the preceding public version, detect this candidate from the production HTTPS endpoint, and verify displayed version/release notes.
+- [ ] Record the preceding public version or `none` for the first release. Before publication, exercise the update prompt against a staged signed manifest with a newer version and verify the displayed version and notes. Keep the production trust configuration intact.
+- [ ] For an upgrade, install the preceding public version and perform the manual upgrade with the draft DMG. For the first release, install the draft on a clean machine, create local state and reinstall the same DMG. Record which path was exercised.
 - [ ] Confirm the shipped Tauri capability permits update checks only and rejects download, install, and process-restart commands.
-- [ ] Test **Later → Review update → Open official release page**, then complete a manual notarized-DMG upgrade with Mix settings, private local credentials, workspace bindings and native client history intact.
+- [ ] Test **Later → Review update → Open official release page**, then verify that Mix settings, private local credentials, workspace bindings and native client history survive the installation path above.
 - [ ] Offline checks and tampered update metadata fail safely without opening or changing the installed App.
 - [ ] Verify both architecture entries in `latest.json`, updater signatures, archive/App signatures and final installed architecture.
 

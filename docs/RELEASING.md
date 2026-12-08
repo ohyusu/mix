@@ -137,7 +137,8 @@ accepted asset set before the draft can become public.
      --output "$evidence_dir/client-compat-claude-config-dir.json"
    ```
 
-   These disposable probes must pass for the exact client builds in the release
+   CI runs both probes with pinned native client versions on disposable Apple
+   Silicon and Intel runners. Repeat them for the exact client builds in the release
    matrix. The Codex probe binds a loopback-only fake Provider and a generated
    synthetic credential. The Claude probe uses separate temporary HOME and
    `CLAUDE_CONFIG_DIR` roots and a cleared process environment. This verifies
@@ -167,8 +168,9 @@ accepted asset set before the draft can become public.
    must compare the inputs with the sealed evidence before approving.
 7. Confirm the release is public, `releases/latest/download/latest.json`
    resolves to the new two-architecture manifest, every expected asset is
-   present, and the preceding production App performs one final read-only
-   update check. Archive the acceptance links with the release record.
+   present, and the preceding production App detects the update. For the first
+   public release, use the just-published App to verify the production endpoint
+   reports the installed version as current. Archive the acceptance links with the release record.
 
 Any failure leaves the release as a draft. Do not edit a sealed evidence file,
 reuse evidence from another candidate, or replace a published tag. A material

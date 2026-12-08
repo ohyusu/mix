@@ -118,3 +118,14 @@ jobs:
           sh scripts/verify-macos-artifact.sh \
             "target/release/bundle/dmg/mix_${version}_${artifact_arch}.dmg" \
             "${{ matrix.machine }}" local
+      - name: Run native client compatibility probes
+        shell: bash
+        run: |
+          clients="$RUNNER_TEMP/mix-test-clients"
+          npm install --prefix "$clients" --registry=https://registry.npmjs.org \
+            --ignore-scripts --no-audit --no-fund --no-package-lock \
+            @openai/codex@0.174.0-alpha.17 @anthropic-ai/claude-code@2.1.89
+          codex=$(find "$clients/node_modules/@openai" -type f -name codex)
+          test -x "$codex"
+          target/release/mix-release compatibility codex-provider-route --codex "$codex"
+          target/release/mix-release compatibility claude-config-dir --claude "$clients/node_modules/.bin/claude"
