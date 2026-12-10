@@ -2442,6 +2442,13 @@ pub(crate) fn validate_codex_config(document: &toml::Table) -> Result<()> {
         }
     }
 
+    fn contains_url_userinfo(value: &toml::Value) -> bool {
+        value.as_str().is_some_and(|raw| {
+            url::Url::parse(raw)
+                .is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
+        })
+    }
+
     fn rejected_value(value: &toml::Value, ancestors: &mut Vec<String>) -> Option<&'static str> {
         match value {
             toml::Value::Table(table) => rejected_setting(table, ancestors),
@@ -2456,6 +2463,15 @@ pub(crate) fn validate_codex_config(document: &toml::Table) -> Result<()> {
         for (key, value) in table {
             let reason =
                 invalid_environment_reference(key, value, ancestors).or(match key.as_str() {
+                    "base_url"
+                    | "openai_base_url"
+                    | "chatgpt_base_url"
+                    | "experimental_realtime_ws_base_url"
+                    | "model_catalog_json"
+                        if contains_url_userinfo(value) =>
+                    {
+                        Some("a Provider URL with embedded userinfo")
+                    }
                     "experimental_bearer_token" => Some("a direct bearer token"),
                     "http_headers" if contains_literal_secret(value) => {
                         Some("credential-bearing static HTTP headers")
@@ -4786,6 +4802,19 @@ mod tests {
         .unwrap();
 
         validate_codex_config(&document).unwrap();
+    }
+
+    #[test]
+    fn codex_config_rejects_provider_url_userinfo() {
+        for config in [
+            "[model_providers.gateway]\nbase_url = \"https://user:password@gateway.example/v1\"\n",
+            "openai_base_url = \"https://user@gateway.example/v1\"\n",
+        ] {
+            let document = toml::from_str::<toml::Table>(config).unwrap();
+            let error = validate_codex_config(&document)
+                .expect_err("Provider URLs must not contain embedded credentials");
+            assert_eq!(error.code, ErrorCode::MixSensitiveDataRejected);
+        }
     }
 
     #[test]

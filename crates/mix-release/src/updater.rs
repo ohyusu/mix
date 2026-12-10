@@ -44,6 +44,9 @@ pub enum Command {
         tag: String,
         #[arg(long)]
         public_key: String,
+        /// Directory containing the versioned updater archives. Defaults to the manifest directory.
+        #[arg(long)]
+        artifacts: Option<PathBuf>,
         manifest: PathBuf,
     },
 }
@@ -91,10 +94,24 @@ pub fn run(command: Command) -> Result<(), String> {
             repository,
             tag,
             public_key,
+            artifacts,
             manifest,
         } => {
             let payload = super::read_json(&manifest)?;
-            verify_manifest(&payload, &version, &repository, &tag, &public_key)?;
+            let artifacts = artifacts.unwrap_or_else(|| {
+                manifest
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."))
+            });
+            verify_manifest(
+                &payload,
+                &version,
+                &repository,
+                &tag,
+                &public_key,
+                &artifacts,
+            )?;
         }
     }
     Ok(())
@@ -130,7 +147,7 @@ fn validate_public_key(value: &str) -> Result<(), String> {
     public_key_id(value).map(|_| ())
 }
 
-fn validate_signature(value: &str, expected_key_id: [u8; 8]) -> Result<String, String> {
+fn validate_signature_structure(value: &str, expected_key_id: [u8; 8]) -> Result<String, String> {
     let encoded = value.trim();
     let decoded = String::from_utf8(decode(encoded, "updater signature")?)
         .map_err(|_| "updater signature must encode UTF-8".to_string())?;
@@ -150,6 +167,34 @@ fn validate_signature(value: &str, expected_key_id: [u8; 8]) -> Result<String, S
         return Err("updater signature key or global signature is invalid".into());
     }
     Ok(encoded.into())
+}
+
+fn validate_signature(
+    value: &str,
+    expected_key_id: [u8; 8],
+    public_key: &str,
+    archive: &[u8],
+) -> Result<String, String> {
+    let encoded = validate_signature_structure(value, expected_key_id)?;
+    verify_archive_signature(public_key, &encoded, archive)?;
+    Ok(encoded)
+}
+
+fn verify_archive_signature(
+    public_key: &str,
+    signature: &str,
+    archive: &[u8],
+) -> Result<(), String> {
+    let key_text = String::from_utf8(decode(public_key.trim(), "updater public key")?)
+        .map_err(|_| "updater public key must encode UTF-8".to_string())?;
+    let signature_text = String::from_utf8(decode(signature.trim(), "updater signature")?)
+        .map_err(|_| "updater signature must encode UTF-8".to_string())?;
+    let key = minisign_verify::PublicKey::decode(&key_text)
+        .map_err(|error| format!("invalid updater public key: {error}"))?;
+    let parsed = minisign_verify::Signature::decode(&signature_text)
+        .map_err(|error| format!("invalid updater signature: {error}"))?;
+    key.verify(archive, &parsed, true)
+        .map_err(|error| format!("updater signature verification failed: {error}"))
 }
 
 fn has_placeholder(value: &str) -> bool {
@@ -239,10 +284,13 @@ fn manifest(
         let signature_path = artifacts.join(format!("{name}.sig"));
         let signature = std::fs::read_to_string(&signature_path)
             .map_err(|error| format!("cannot read {}: {error}", signature_path.display()))?;
+        let archive_bytes = std::fs::read(&archive)
+            .map_err(|error| format!("cannot read {}: {error}", archive.display()))?;
+        let encoded_signature = validate_signature(&signature, key_id, public_key, &archive_bytes)?;
         platforms.insert(
             format!("darwin-{architecture}"),
             json!({
-                "signature":validate_signature(&signature, key_id)?,
+                "signature":encoded_signature,
                 "url":archive_url(repository, tag, &name),
             }),
         );
@@ -260,6 +308,7 @@ fn verify_manifest(
     repository: &str,
     tag: &str,
     public_key: &str,
+    artifacts: &Path,
 ) -> Result<(), String> {
     validate_identity(version, repository, tag)?;
     let key_id = public_key_id(public_key)?;
@@ -279,9 +328,14 @@ fn verify_manifest(
             .get(&format!("darwin-{architecture}"))
             .and_then(Value::as_object)
             .ok_or_else(|| format!("missing darwin-{architecture}"))?;
+        let archive = artifacts.join(&name);
+        let archive_bytes = std::fs::read(&archive)
+            .map_err(|error| format!("cannot read {}: {error}", archive.display()))?;
         validate_signature(
             entry.get("signature").and_then(Value::as_str).unwrap_or(""),
             key_id,
+            public_key,
+            &archive_bytes,
         )?;
         if entry.get("url").and_then(Value::as_str)
             != Some(archive_url(repository, tag, &name).as_str())
@@ -327,8 +381,9 @@ mod tests {
         let key_id = *b"12345678";
         let key = public_key(key_id);
         assert_eq!(public_key_id(&key).expect("valid key"), key_id);
-        assert!(validate_signature(&signature(key_id), key_id).is_ok());
-        assert!(validate_signature(&signature(*b"87654321"), key_id).is_err());
+        assert!(validate_signature_structure(&signature(key_id), key_id).is_ok());
+        assert!(validate_signature_structure(&signature(*b"87654321"), key_id).is_err());
+        assert!(verify_archive_signature(&key, &signature(key_id), b"archive").is_err());
     }
 
     #[test]

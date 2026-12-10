@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.1.14] - 2026-12-10
+
+### Fixed
+
+- Release manifest verification now validates Minisign signatures against the exact updater archives.
+- Account switching restores a synchronized source overlay when a later transaction stage fails.
+- Schema 3 Mix state migrates atomically to the current schema under an exclusive lock.
+- Codex Provider URLs with embedded credentials are rejected, and native history reads reject symlinked databases.
+- Variable-width history rewrites recheck the same file descriptor before writing.
+- Project launches after account switching follow the adapter capability, and CLI launches no longer block the async runtime.
+
 All notable user-facing changes to Mix are documented here. Mix follows
 [Semantic Versioning](https://semver.org/) during the 0.x development series.
 

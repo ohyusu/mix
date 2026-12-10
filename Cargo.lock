@@ -2408,7 +2408,7 @@ dependencies = [
 
 [[package]]
 name = "mix-cli"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -2422,7 +2422,7 @@ dependencies = [
 
 [[package]]
 name = "mix-core"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2438,13 +2438,14 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "toml 1.1.5+spec-1.1.0",
+ "url",
  "uuid",
  "walkdir",
 ]
 
 [[package]]
 name = "mix-macos"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "base64 0.22.1",
  "minisign-verify",
@@ -2464,12 +2465,13 @@ dependencies = [
 
 [[package]]
 name = "mix-release"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "base64 0.22.1",
  "chrono",
  "clap",
  "flate2",
+ "minisign-verify",
  "semver",
  "serde_json",
  "sha2",
@@ -2483,7 +2485,7 @@ dependencies = [
 
 [[package]]
 name = "mix-server"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "axum",
  "mix-core",

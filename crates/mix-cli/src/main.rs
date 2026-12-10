@@ -207,11 +207,14 @@ async fn run(cli: Cli) -> mix_core::Result<()> {
             client,
             profile,
             workspace,
-        } => emit(
-            cli.json,
-            service.run(&client, &profile, workspace.as_deref())?,
-            HumanOutput::Summary("Client launched"),
-        ),
+        } => {
+            let result = tokio::task::spawn_blocking(move || {
+                service.run(&client, &profile, workspace.as_deref())
+            })
+            .await
+            .map_err(|_| Error::new(ErrorCode::MixInternalError, "the run worker stopped"))??;
+            emit(cli.json, result, HumanOutput::Summary("Client launched"))
+        }
         Command::Sync { client } => emit(
             cli.json,
             service.sync_active_account(&client)?,

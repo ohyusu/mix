@@ -33,21 +33,32 @@ pub(super) fn open_codex_history_database(
     path: &Path,
     context: &str,
 ) -> Result<Option<Connection>> {
+    // SQLite's NOFOLLOW flag applies to every path component on macOS. Resolve
+    // the trusted parent first, while keeping the final database component
+    // protected by NOFOLLOW.
+    let open_path = path
+        .file_name()
+        .and_then(|name| {
+            path.parent()
+                .and_then(|parent| parent.canonicalize().ok())
+                .map(|parent| parent.join(name))
+        })
+        .unwrap_or_else(|| path.to_path_buf());
     // WAL databases can outlive their -wal/-shm files after the client exits.
     // SQLite may need to recreate sidecars for a SELECT. When a WAL exists,
     // use a read-only connection to preserve its uncheckpointed contents.
-    let wal = path.with_file_name(format!(
+    let wal = open_path.with_file_name(format!(
         "{}-wal",
-        path.file_name().unwrap_or_default().to_string_lossy()
+        open_path.file_name().unwrap_or_default().to_string_lossy()
     ));
     let flags = match fs::symlink_metadata(wal) {
-        Ok(_) => OpenFlags::SQLITE_OPEN_READ_ONLY,
+        Ok(_) => OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            OpenFlags::SQLITE_OPEN_READ_WRITE
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW
         }
         Err(error) => return Err(Error::io("cannot inspect Codex state journal", error)),
     };
-    match Connection::open_with_flags(path, flags) {
+    match Connection::open_with_flags(open_path, flags) {
         Ok(connection) => {
             connection
                 .pragma_update(None, "query_only", true)

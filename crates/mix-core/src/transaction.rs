@@ -612,10 +612,24 @@ fn apply_rewrite(root: &Path, rewrite: &FileTokenRewrite, forward: bool) -> Resu
     } else {
         (&rewrite.to, &rewrite.from)
     };
-    if read_at(&path, rewrite.offset, replacement.len()).is_ok_and(|value| value == *replacement) {
+    // A variable-width rewrite is idempotent only when the two byte strings
+    // cannot be confused by a prefix match. Native JSON tokens include their
+    // closing quote, so legitimate provider rewrites remain unambiguous. A
+    // bare prefix is rejected closed rather than silently accepting the wrong
+    // state during recovery.
+    let expected_is_current = read_at(&path, rewrite.offset, expected.len())
+        .map(|current| current == *expected)
+        .unwrap_or(false);
+    let replacement_is_current = read_at(&path, rewrite.offset, replacement.len())
+        .is_ok_and(|current| current == *replacement);
+    // When one token is a prefix of the other, both reads can match. Prefer
+    // the longer candidate: a longer expected token means the forward rewrite
+    // still needs to run, while a longer replacement means rollback already
+    // completed.
+    if replacement_is_current && (!expected_is_current || replacement.len() > expected.len()) {
         return Ok(());
     }
-    if read_at(&path, rewrite.offset, expected.len())? != *expected {
+    if !expected_is_current {
         return Err(Error::new(
             ErrorCode::MixSwitchRecoveryFailed,
             format!("client history has an unexpected value: {}", path.display()),
@@ -634,6 +648,17 @@ fn apply_rewrite(root: &Path, rewrite: &FileTokenRewrite, forward: bool) -> Resu
     let mut file = options
         .open(&path)
         .map_err(|error| Error::io("cannot update client history", error))?;
+    file.seek(std::io::SeekFrom::Start(rewrite.offset))
+        .map_err(|error| Error::io("cannot seek client history", error))?;
+    let mut current = vec![0; expected.len()];
+    std::io::Read::read_exact(&mut file, &mut current)
+        .map_err(|error| Error::io("cannot read client history", error))?;
+    if current != *expected {
+        return Err(Error::new(
+            ErrorCode::MixSwitchRecoveryFailed,
+            "client history changed during the Provider update",
+        ));
+    }
     file.seek(std::io::SeekFrom::Start(rewrite.offset))
         .map_err(|error| Error::io("cannot seek client history", error))?;
     std::io::Write::write_all(&mut file, replacement)
@@ -1067,6 +1092,26 @@ mod tests {
             apply_rewrite(root.path(), &rewrite, false).unwrap();
             assert_eq!(fs::read(&path).unwrap(), original);
         }
+    }
+
+    #[test]
+    fn variable_width_bare_prefix_rewrites_are_idempotent() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("history.jsonl");
+        let rewrite = FileTokenRewrite {
+            relative: "history.jsonl".into(),
+            offset: 7,
+            from: b"openai".to_vec(),
+            to: b"open".to_vec(),
+        };
+        fs::write(&path, b"prefix openai suffix").unwrap();
+        apply_rewrite(root.path(), &rewrite, true).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"prefix open suffix");
+        apply_rewrite(root.path(), &rewrite, true).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"prefix open suffix");
+        apply_rewrite(root.path(), &rewrite, false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"prefix openai suffix");
+        apply_rewrite(root.path(), &rewrite, false).unwrap();
     }
 
     #[test]

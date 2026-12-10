@@ -140,6 +140,7 @@ jobs:
             --repository "$GITHUB_REPOSITORY" \
             --tag "$RELEASE_TAG" \
             --public-key "$MIX_UPDATER_SIGNING_PUBLIC_KEY" \
+            --artifacts release-artifacts \
             release-artifacts/latest.json
           for arch in aarch64 x86_64; do
             target/release/mix-release sbom verify \

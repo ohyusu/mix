@@ -4,6 +4,7 @@ use crate::fs::{
 use crate::model::is_environment_variable_name;
 use crate::{Config, Error, ErrorCode, Result, CONFIG_VERSION};
 use fs2::FileExt;
+use serde_json::{json, Value};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -11,6 +12,12 @@ use std::path::{Component, Path, PathBuf};
 pub struct ConfigStore {
     path: PathBuf,
 }
+
+// Schema 3 is the immediate predecessor boundary. Its data model is treated
+// as compatible with the current one because the fields introduced since then
+// have explicit serde defaults. Keep this boundary narrow so an unknown or
+// future schema is never guessed into a potentially destructive interpretation.
+const FIRST_MIGRATABLE_CONFIG_VERSION: u32 = 3;
 
 impl ConfigStore {
     pub fn new(path: impl AsRef<Path>) -> Result<Self> {
@@ -53,12 +60,18 @@ impl ConfigStore {
     }
 
     fn load_unlocked(&self) -> Result<Config> {
+        Ok(self.load_unlocked_with_migration()?.0)
+    }
+
+    fn load_unlocked_with_migration(&self) -> Result<(Config, bool)> {
         if !self.path.exists() {
             let root = self.root()?.to_path_buf();
-            return Ok(Config::empty(root));
+            return Ok((Config::empty(root), false));
         }
         let payload = read_bounded(&self.path, MAX_LOCAL_JSON_BYTES, "cannot read Mix config")?;
-        let config: Config = serde_json::from_slice(&payload)?;
+        let value: Value = serde_json::from_slice(&payload)?;
+        let (value, migrated) = migrate_config_value(value)?;
+        let config: Config = serde_json::from_value(value)?;
         validate(&config)?;
         if config.root != self.root()? {
             return Err(Error::new(
@@ -66,14 +79,21 @@ impl ConfigStore {
                 "Mix root must be the config directory",
             ));
         }
-        Ok(config)
+        Ok((config, migrated))
     }
 
     pub fn load(&self) -> Result<Config> {
         let lock = open_lock(&self.lock_path()?)?;
-        lock.lock_shared()
+        // Loading may need to persist a schema migration. Hold the exclusive
+        // lock for the whole read so another Mix process cannot observe the
+        // old shape or race the rewrite.
+        lock.lock_exclusive()
             .map_err(|error| Error::io("cannot lock Mix config", error))?;
-        self.load_unlocked()
+        let (config, migrated) = self.load_unlocked_with_migration()?;
+        if migrated {
+            atomic_json(&self.path, &config)?;
+        }
+        Ok(config)
     }
 
     pub fn mutate<T>(&self, operation: impl FnOnce(&mut Config) -> Result<T>) -> Result<T> {
@@ -97,10 +117,10 @@ impl ConfigStore {
     pub fn initialize(&self) -> Result<Config> {
         let parent = self.root()?;
         private_dir(parent)?;
-        if self.path.exists() {
-            return self.load();
+        if !self.path.exists() {
+            return self.mutate(|config| Ok(config.clone()));
         }
-        self.mutate(|config| Ok(config.clone()))
+        self.load()
     }
 
     fn mutation_was_persisted(&self, revision: &str) -> bool {
@@ -110,6 +130,80 @@ impl ConfigStore {
             .as_deref()
             == Some(revision)
     }
+}
+
+fn migrate_config_value(mut value: Value) -> Result<(Value, bool)> {
+    let version = value
+        .get("version")
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::MixConfigInvalid,
+                "Mix config schema version is missing or invalid",
+            )
+        })?;
+    if version == CONFIG_VERSION {
+        return Ok((value, false));
+    }
+    if !(FIRST_MIGRATABLE_CONFIG_VERSION..CONFIG_VERSION).contains(&version) {
+        return Err(Error::new(
+            ErrorCode::MixConfigInvalid,
+            format!("Mix config schema {version} is unsupported; expected {CONFIG_VERSION}"),
+        ));
+    }
+    let object = value.as_object_mut().ok_or_else(|| {
+        Error::new(
+            ErrorCode::MixConfigInvalid,
+            "Mix config must contain an object",
+        )
+    })?;
+    object.entry("apps").or_insert_with(|| json!({}));
+    object
+        .entry("workspace_bindings")
+        .or_insert_with(|| json!({}));
+    object.entry("workspace_meta").or_insert_with(|| json!({}));
+    object.entry("pending_cleanup").or_insert_with(|| json!({}));
+    object.entry("meta").or_insert_with(|| json!({}));
+
+    let apps = object
+        .get_mut("apps")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| Error::new(ErrorCode::MixConfigInvalid, "Mix apps must be an object"))?;
+    for app in apps.values_mut() {
+        let app = app.as_object_mut().ok_or_else(|| {
+            Error::new(ErrorCode::MixConfigInvalid, "Mix client must be an object")
+        })?;
+        app.entry("active_profile").or_insert(Value::Null);
+        app.entry("profiles").or_insert_with(|| json!({}));
+        app.entry("run").or_insert_with(|| json!({"command": []}));
+        let profiles = app
+            .get_mut("profiles")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::MixConfigInvalid,
+                    "Mix profiles must be an object",
+                )
+            })?;
+        for profile in profiles.values_mut() {
+            let profile = profile.as_object_mut().ok_or_else(|| {
+                Error::new(ErrorCode::MixConfigInvalid, "Mix profile must be an object")
+            })?;
+            profile
+                .entry("label_origin")
+                .or_insert_with(|| json!("generated"));
+            profile.entry("files").or_insert_with(|| json!({}));
+            profile.entry("secret_files").or_insert_with(|| json!({}));
+            profile.entry("env").or_insert_with(|| json!({}));
+            profile.entry("secrets").or_insert_with(|| json!({}));
+            profile.entry("auth_strategy").or_insert(Value::Null);
+            profile.entry("account_fingerprint").or_insert(Value::Null);
+            profile.entry("account_identity").or_insert(Value::Null);
+        }
+    }
+    object.insert("version".into(), Value::from(CONFIG_VERSION));
+    Ok((value, true))
 }
 
 fn validate_identifier(value: &str, label: &str) -> Result<()> {
@@ -522,5 +616,65 @@ mod tests {
             .expect("initialized config revision");
         assert!(store.mutation_was_persisted(&revision));
         assert!(!store.mutation_was_persisted(&uuid::Uuid::new_v4().to_string()));
+    }
+
+    #[test]
+    fn migrates_the_previous_config_schema_before_validation() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("mix/config.json");
+        let mix_root = path.parent().unwrap();
+        fs::create_dir_all(mix_root).unwrap();
+        let legacy = serde_json::json!({
+            "version": FIRST_MIGRATABLE_CONFIG_VERSION,
+            "root": mix_root,
+            "apps": {
+                "codex": {
+                    "adapter": "codex",
+                    "live_dir": root.path().join(".codex"),
+                    "profiles": {
+                        "personal": {
+                            "id": "550e8400-e29b-41d4-a716-446655440000",
+                            "label": "Personal"
+                        }
+                    },
+                    "run": {"command": ["codex"]}
+                }
+            }
+        });
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let store = ConfigStore::new(&path).unwrap();
+        let config = store.initialize().unwrap();
+        assert_eq!(config.version, CONFIG_VERSION);
+        assert!(config.workspace_bindings.is_empty());
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(persisted["version"], CONFIG_VERSION);
+        assert!(persisted["pending_cleanup"].is_object());
+        assert_eq!(
+            persisted["apps"]["codex"]["profiles"]["personal"]["label_origin"],
+            "generated"
+        );
+    }
+
+    #[test]
+    fn rejects_a_schema_older_than_the_migration_boundary() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("mix/config.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "version": FIRST_MIGRATABLE_CONFIG_VERSION - 1,
+                "root": path.parent().unwrap()
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let store = ConfigStore::new(&path).unwrap();
+        assert_eq!(
+            store.initialize().unwrap_err().code,
+            ErrorCode::MixConfigInvalid
+        );
     }
 }

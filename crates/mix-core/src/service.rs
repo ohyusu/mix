@@ -1067,6 +1067,7 @@ impl MixService {
         self.ensure_no_recovery_for(&config)?;
         let mut prepared = None;
         let mut restart_on_failure = None;
+        let mut source_overlay_restore: Option<(PathBuf, Vec<u8>)> = None;
         let operation = self.store.mutate(|config| {
             let client = config
                 .apps
@@ -1100,6 +1101,20 @@ impl MixService {
             *stage = "synchronize_credentials";
             global_account.synchronize_credentials(client, self.vault.as_ref())?;
             let source = global_account.switch_source(client)?;
+            if let Some(source_name) = source.as_deref() {
+                if let Some(path) = client
+                    .profiles
+                    .get(source_name)
+                    .and_then(|profile| profile.files.get("config.toml"))
+                {
+                    if path.is_file() {
+                        source_overlay_restore = Some((
+                            path.clone(),
+                            read_bounded(path, 2 * 1024 * 1024, "cannot back up account overlay")?,
+                        ));
+                    }
+                }
+            }
             if source.as_deref() == Some(profile.as_str()) {
                 *stage = "synchronize_current";
                 let synchronized =
@@ -1193,6 +1208,16 @@ impl MixService {
         let mut outcome = match operation {
             Ok(outcome) => outcome,
             Err(error) => {
+                if let Some((path, bytes)) = source_overlay_restore.take() {
+                    if let Err(restore) = atomic_write(&path, &bytes) {
+                        return Err(Error::new(
+                            ErrorCode::MixSwitchRecoveryFailed,
+                            format!(
+                                "account switch failed and the saved account overlay could not be restored: {restore}"
+                            ),
+                        ));
+                    }
+                }
                 if let Some(journal) = prepared {
                     return self.rollback_failed_switch(&config, app, journal, error);
                 }
@@ -1219,6 +1244,16 @@ impl MixService {
                     // The commit marker could not be made durable, so this
                     // is still a recoverable prepared transaction. Restore
                     // the old state before reporting the switch as failed.
+                    if let Some((path, bytes)) = source_overlay_restore.take() {
+                        atomic_write(&path, &bytes).map_err(|restore| {
+                            Error::new(
+                                ErrorCode::MixSwitchRecoveryFailed,
+                                format!(
+                                    "account switch commit failed and the saved account overlay could not be restored: {restore}"
+                                ),
+                            )
+                        })?;
+                    }
                     let pending = pending.ok_or_else(|| {
                         Error::new(
                             ErrorCode::MixSwitchRecoveryFailed,
@@ -8470,7 +8505,10 @@ enabled = true
                         "current".into(),
                         Profile {
                             label: "Current".into(),
-                            files: BTreeMap::from([("config.toml".into(), current_profile_config)]),
+                            files: BTreeMap::from([(
+                                "config.toml".into(),
+                                current_profile_config.clone(),
+                            )]),
                             secret_files: BTreeMap::from([("auth.json".into(), current_reference)]),
                             account_fingerprint: crate::CodexAdapter::fingerprint(&current_auth),
                             ..Profile::default()
@@ -8511,6 +8549,10 @@ enabled = true
         assert_eq!(
             crate::CodexAdapter::parse_auth(&live.join("auth.json")).unwrap(),
             current_auth
+        );
+        assert_eq!(
+            read_codex_config(&current_profile_config).unwrap(),
+            toml::from_str::<toml::Table>(current_config).unwrap()
         );
         assert_eq!(
             service.store.load().unwrap().apps["codex"]

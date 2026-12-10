@@ -350,6 +350,7 @@ jobs:
             --repository "$GITHUB_REPOSITORY" \
             --tag "$GITHUB_REF_NAME" \
             --public-key "$MIX_UPDATER_SIGNING_PUBLIC_KEY" \
+            --artifacts release-artifacts \
             release-artifacts/latest.json
       - name: Verify SBOMs and generate third-party notices
         shell: bash

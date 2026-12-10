@@ -435,7 +435,7 @@ export default function App() {
     setToast({ message, tone });
   }
 
-  async function load(silent = false) {
+  async function load(silent = false): Promise<Snapshot | undefined> {
     const generation = ++loadGeneration.current;
     if (!silent) setLoading(true);
     try {
@@ -461,6 +461,7 @@ export default function App() {
           recovery: current.recovery,
         });
       }
+      return nextSnapshot;
     } catch (error) {
       if (generation !== loadGeneration.current) return;
       setServiceError(error instanceof ApiError
@@ -965,15 +966,20 @@ export default function App() {
         result = await attemptSwitch();
       }
       setDialog(null);
-      await load(true);
+      const refreshed = await load(true);
       if (pending?.kind === "project") {
         try {
-          await request("/api/native/open", {
+          const client = (refreshed || snapshot).apps.find((item) => item.name === app);
+          const opensDesktop = clientCapabilityAvailable(client, "project.open_native");
+          await request(opensDesktop ? "/api/native/open" : "/api/run", {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ app, cwd: pending.cwd }),
+            body: JSON.stringify(opensDesktop
+              ? { app, cwd: pending.cwd }
+              : { app, profile, cwd: pending.cwd }),
           });
-          notify(result.warning ? `${t("projectOpenedInClient")} · ${t("operationCompletedWithWarning")}` : t("projectOpenedInClient"), result.warning ? "warning" : "success");
+          const opened = opensDesktop ? t("projectOpenedInClient") : t("runLaunched");
+          notify(result.warning ? `${opened} · ${t("operationCompletedWithWarning")}` : opened, result.warning ? "warning" : "success");
         } catch (error) {
           const reason = localizedFailureMessage(error, t, t("unknownError"));
           notify(t("projectNotOpenedAfterSwitch", { reason }), "warning");
@@ -1003,13 +1009,13 @@ export default function App() {
           : t("switchCompleted");
       notify(warning ? `${completed} · ${t("operationCompletedWithWarning")}` : completed, warning ? "warning" : "success");
     } catch (error) {
-      await load(true);
+      const refreshed = await load(true);
       const summary = localizedFailureMessage(error, t, t("unknownError"));
       const restoredProfile = error instanceof ApiError && error.code === "MIX_SWITCH_ROLLED_BACK"
         ? error.details.from_profile
         : undefined;
       const restored = typeof restoredProfile === "string"
-        ? snapshot.apps
+        ? (refreshed || snapshot).apps
           .find((item) => item.name === app)
           ?.profiles.find((item) => item.name === restoredProfile)
         : undefined;
@@ -1153,7 +1159,7 @@ export default function App() {
             canAddClient={discovery.some((client) => !client.configured)}
             busy={clientActionsBlocked}
             switchingTarget={switchingTarget}
-            onRefresh={() => load(true)}
+            onRefresh={async () => { await load(true); }}
             onAddClient={() => setDialog({ kind: "client" })}
             onAddProfile={(app) => setDialog({ kind: "profile", app })}
             onEditProfile={(app, profile) => setDialog({ kind: "profile-edit", app, profile })}
