@@ -22,21 +22,25 @@ jobs:
         working-directory: apps/macos
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: apps/macos/package-lock.json
-      - run: npm ci
+      - run: npm ci --registry=https://registry.npmjs.org
       - run: npm test
       - run: npm run build
-      - run: npm audit --audit-level=high
+      - run: npm audit --registry=https://registry.npmjs.org --audit-level=high
 
   rust-security:
     name: Rust dependency audit
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - run: rustup toolchain install 1.98.0 --profile minimal
       - run: cargo +1.98.0 install cargo-audit --version 0.22.2 --locked
       - run: cargo +1.98.0 audit --file Cargo.lock
@@ -57,12 +61,14 @@ jobs:
             machine: x86_64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: apps/macos/package-lock.json
-      - run: npm ci
+      - run: npm ci --registry=https://registry.npmjs.org
         working-directory: apps/macos
       - run: sh scripts/bootstrap-rust.sh
         working-directory: apps/macos
@@ -117,14 +123,16 @@ jobs:
           sh scripts/verify-macos-cli-installer.sh "$package" "${{ matrix.machine }}" local "$version"
           sh scripts/verify-macos-artifact.sh \
             "target/release/bundle/dmg/mix_${version}_${artifact_arch}.dmg" \
-            "${{ matrix.machine }}" local
+            "${{ matrix.machine }}" local "$version"
       - name: Run native client compatibility probes
         shell: bash
         run: |
           clients="$RUNNER_TEMP/mix-test-clients"
           npm install --prefix "$clients" --registry=https://registry.npmjs.org \
-            --ignore-scripts --no-audit --no-fund --no-package-lock \
+            --ignore-scripts --no-audit --no-fund --package-lock-only \
             @openai/codex@0.174.0-alpha.17 @anthropic-ai/claude-code@2.1.89
+          npm ci --prefix "$clients" --registry=https://registry.npmjs.org \
+            --ignore-scripts --no-audit --no-fund
           codex=$(find "$clients/node_modules/@openai" -type f -name codex)
           test -x "$codex"
           target/release/mix-release compatibility codex-provider-route --codex "$codex"

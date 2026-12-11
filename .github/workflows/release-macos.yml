@@ -3,7 +3,10 @@ name: Release macOS App and CLI
 on:
   push:
     tags: ["v*"]
-  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -18,6 +21,8 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version-file: .nvmrc
@@ -31,8 +36,8 @@ jobs:
         run: |
           cargo +1.98.0 install cargo-audit --version 0.22.2 --locked
           cargo +1.98.0 audit --file Cargo.lock
-          npm ci --prefix apps/macos
-          npm audit --prefix apps/macos --audit-level=high
+          npm ci --prefix apps/macos --registry=https://registry.npmjs.org
+          npm audit --prefix apps/macos --registry=https://registry.npmjs.org --audit-level=high
       - id: version
         name: Verify release metadata
         shell: bash
@@ -40,12 +45,15 @@ jobs:
           version=$(target/release/mix-release meta version)
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             target/release/mix-release meta check-tag "$GITHUB_REF_NAME"
+            git show-ref --verify --quiet "refs/tags/$GITHUB_REF_NAME"
+            test "$(git rev-parse HEAD)" = "$(git rev-list -n 1 "$GITHUB_REF_NAME")"
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Verify public dependency sources
         run: target/release/mix-release sbom source-check
 
   macos:
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: preflight
     environment: release
     permissions:
@@ -70,12 +78,14 @@ jobs:
       MIX_TOOL_ROOT: ${{ github.workspace }}/.tools
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: apps/macos/package-lock.json
-      - run: npm ci
+      - run: npm ci --registry=https://registry.npmjs.org
         working-directory: apps/macos
       - run: sh scripts/bootstrap-rust.sh
         working-directory: apps/macos
@@ -232,6 +242,7 @@ jobs:
           "target/release/bundle/dmg/mix_${{ needs.preflight.outputs.version }}_${{ matrix.artifact_arch }}.dmg"
           "${{ matrix.machine }}"
           release
+          "${{ needs.preflight.outputs.version }}"
       - name: Verify signed CLI installer and Local Web resources
         shell: bash
         run: |
@@ -247,6 +258,7 @@ jobs:
           "release-artifacts/mix_${{ needs.preflight.outputs.version }}_${{ matrix.artifact_arch }}.app.tar.gz.sig"
           "${{ matrix.machine }}"
           release
+          "${{ needs.preflight.outputs.version }}"
       - name: Stage DMG
         shell: bash
         run: |
@@ -324,6 +336,8 @@ jobs:
       artifact-metadata: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Build pinned release tooling
         run: |
           rustup toolchain install 1.98.0 --profile minimal

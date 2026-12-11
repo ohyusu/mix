@@ -127,6 +127,14 @@ pub fn run(command: Command, root: &Path) -> Result<(), String> {
                 if !source.is_empty() && source != CARGO_SOURCE {
                     return Err(format!("Cargo.lock contains a non-public source: {source}"));
                 }
+                if !source.is_empty()
+                    && package
+                        .get("checksum")
+                        .and_then(toml::Value::as_str)
+                        .is_none()
+                {
+                    return Err("Cargo.lock registry package has no checksum".into());
+                }
             }
             let package = super::read_json(&root.join("apps/macos/package.json"))?;
             if package.get("license").and_then(Value::as_str) != Some("MIT") {
@@ -569,12 +577,16 @@ fn generate(
     let mut components = cargo.components;
     let mut dependencies = cargo.dependencies;
     let mut direct = cargo.direct;
-    let root_name = if target == "macos" {
+    let root_name = if matches!(target, "macos" | "cli") {
         let npm = npm_components(root)?;
         components.extend(npm.components);
         dependencies.extend(npm.dependencies);
         direct.extend(npm.direct);
-        "mix-macos"
+        if target == "macos" {
+            "mix-macos"
+        } else {
+            "mix-cli"
+        }
     } else {
         "mix-cli"
     };
@@ -614,6 +626,86 @@ fn generate(
     }))
 }
 
+fn validate_root_component(
+    root: &Value,
+    version: &str,
+    artifact: Option<&Path>,
+) -> Result<(String, String, String, String), String> {
+    if root["type"] != "application"
+        || root["version"].as_str() != Some(version)
+        || root["licenses"] != licenses("MIT")?
+    {
+        return Err("SBOM root metadata mismatch".into());
+    }
+    let properties = property_map(root);
+    let target = properties
+        .get("mix:target")
+        .map(String::as_str)
+        .ok_or("SBOM root has no target")?;
+    let architecture = properties
+        .get("mix:architecture")
+        .map(String::as_str)
+        .ok_or("SBOM root has no architecture")?;
+    if !matches!(target, "macos" | "cli") || !matches!(architecture, "aarch64" | "x86_64") {
+        return Err("SBOM root target or architecture is invalid".into());
+    }
+    let artifact_name = properties
+        .get("mix:artifact")
+        .map(String::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or("SBOM root has no artifact identity")?;
+    if artifact
+        .is_some_and(|path| path.file_name().and_then(|name| name.to_str()) != Some(artifact_name))
+    {
+        return Err("SBOM artifact identity mismatch".into());
+    }
+    let artifact_hash = hash_value(root, "SHA-256")
+        .ok_or("SBOM root has no artifact hash")?
+        .to_owned();
+    if artifact_hash.len() != 64
+        || !artifact_hash
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return Err("SBOM root artifact hash is invalid".into());
+    }
+    if let Some(path) = artifact {
+        if super::sha256(path)? != artifact_hash {
+            return Err("SBOM artifact hash mismatch".into());
+        }
+    }
+    let expected_name = if target == "macos" {
+        format!("mix-{target}")
+    } else {
+        "mix-cli".into()
+    };
+    if root["name"].as_str() != Some(expected_name.as_str()) {
+        return Err("SBOM root application identity mismatch".into());
+    }
+    let expected_artifact = if target == "macos" {
+        format!("mix_{version}_{architecture}.dmg")
+    } else {
+        format!("mix_{version}_cli_{architecture}.pkg")
+    };
+    if artifact_name != expected_artifact.as_str() {
+        return Err("SBOM root artifact filename is not bound to version and target".into());
+    }
+    let expected_ref = format!(
+        "{}?arch={}",
+        purl("generic", &expected_name, version),
+        encode(architecture, false)
+    );
+    if root["bom-ref"].as_str() != Some(expected_ref.as_str()) {
+        return Err("SBOM root bom-ref is not bound to target, architecture, and version".into());
+    }
+    Ok((
+        target.into(),
+        architecture.into(),
+        artifact_name.into(),
+        artifact_hash,
+    ))
+}
+
 fn verify(root: &Path, path: &Path, artifact: Option<&Path>) -> Result<usize, String> {
     let document = super::read_json(path)?;
     if document["bomFormat"] != "CycloneDX"
@@ -630,25 +722,52 @@ fn verify(root: &Path, path: &Path, artifact: Option<&Path>) -> Result<usize, St
     if serial.is_none() {
         return Err("SBOM serialNumber must be a UUID URN".into());
     }
+    let version = super::release_version(root)?;
     let root_component = &document["metadata"]["component"];
-    if root_component["version"] != super::release_version(root)?
-        || root_component["licenses"] != licenses("MIT")?
-    {
-        return Err("SBOM root metadata mismatch".into());
+    let (target, architecture, artifact_name, artifact_hash) =
+        validate_root_component(root_component, &version, artifact)?;
+    if target == "cli" && !artifact_name.ends_with(".pkg") {
+        return Err("CLI SBOM root artifact is not a signed Installer package".into());
     }
-    if let Some(artifact) = artifact {
-        let expected = super::sha256(artifact)?;
-        if hash_value(root_component, "SHA-256") != Some(expected.as_str()) {
-            return Err("SBOM artifact hash mismatch".into());
-        }
+    if target == "macos" && !artifact_name.ends_with(".dmg") {
+        return Err("macOS SBOM root artifact is not a DMG".into());
     }
     let components = document["components"]
         .as_array()
         .ok_or("SBOM has no components")?;
+    if components.is_empty() {
+        return Err("SBOM must contain at least one dependency component".into());
+    }
     let references = components
         .iter()
-        .map(|item| item["bom-ref"].as_str().unwrap_or(""))
-        .collect::<Vec<_>>();
+        .map(|item| {
+            item["bom-ref"]
+                .as_str()
+                .ok_or_else(|| "SBOM component has no bom-ref".to_string())
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    if references.iter().any(|reference| reference.is_empty()) {
+        return Err("SBOM component has an empty bom-ref".into());
+    }
+    let expected_serial = {
+        let seed = [
+            target.as_str(),
+            architecture.as_str(),
+            &version,
+            &artifact_hash,
+        ]
+        .into_iter()
+        .chain(references.iter().copied())
+        .collect::<Vec<_>>()
+        .join("\n");
+        format!(
+            "urn:uuid:{}",
+            uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, seed.as_bytes())
+        )
+    };
+    if document["serialNumber"].as_str() != Some(expected_serial.as_str()) {
+        return Err("SBOM serialNumber is not bound to its dependency inventory".into());
+    }
     if references.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err("SBOM components must be uniquely sorted".into());
     }
@@ -873,6 +992,34 @@ mod tests {
     #[test]
     fn generated_hashes_are_lowercase_hex() {
         assert_eq!(hex(&[0, 15, 16, 255]), "000f10ff");
+    }
+
+    #[test]
+    fn root_component_is_bound_to_release_identity() {
+        let root = json!({
+            "bom-ref": "pkg:generic/mix-macos@1.2.3?arch=aarch64",
+            "type": "application",
+            "name": "mix-macos",
+            "version": "1.2.3",
+            "licenses": licenses("MIT").unwrap(),
+            "hashes": [{"alg":"SHA-256","content":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],
+            "properties": properties("mix", &[
+                ("artifact", "mix_1.2.3_aarch64.dmg"),
+                ("architecture", "aarch64"),
+                ("target", "macos"),
+            ]),
+        });
+        assert!(validate_root_component(&root, "1.2.3", None).is_ok());
+        let mut tampered = root.clone();
+        tampered["properties"] = properties(
+            "mix",
+            &[
+                ("artifact", "mix_9.9.9_aarch64.dmg"),
+                ("architecture", "aarch64"),
+                ("target", "macos"),
+            ],
+        );
+        assert!(validate_root_component(&tampered, "1.2.3", None).is_err());
     }
 
     #[test]

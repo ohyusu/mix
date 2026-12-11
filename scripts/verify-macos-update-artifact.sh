@@ -7,6 +7,7 @@ ARCHIVE=${1:?updater archive path is required}
 SIGNATURE=${2:?updater signature path is required}
 EXPECTED_ARCH=${3:?expected architecture is required: arm64 or x86_64}
 SIGNING_MODE=${4:-local}
+EXPECTED_VERSION=${5:-}
 : "${MIX_UPDATER_PUBKEY:?MIX_UPDATER_PUBKEY is required for cryptographic verification}"
 
 case "$EXPECTED_ARCH" in
@@ -17,6 +18,11 @@ case "$SIGNING_MODE" in
   local|release) ;;
   *) echo "signing mode must be local or release" >&2; exit 2 ;;
 esac
+if [ -n "$EXPECTED_VERSION" ]; then
+  case "$EXPECTED_VERSION" in
+    ''|*[!0-9A-Za-z.+-]*) echo "invalid expected version: $EXPECTED_VERSION" >&2; exit 2 ;;
+  esac
+fi
 
 ARCHIVE=$(CDPATH='' cd -- "$(dirname -- "$ARCHIVE")" && pwd)/$(basename "$ARCHIVE")
 SIGNATURE=$(CDPATH='' cd -- "$(dirname -- "$SIGNATURE")" && pwd)/$(basename "$SIGNATURE")
@@ -35,6 +41,11 @@ trap cleanup EXIT INT TERM
 APP_BUNDLE="$TEMP_DIR/mix.app"
 test -d "$APP_BUNDLE"
 test -f "$APP_BUNDLE/Contents/Resources/icon.icns"
+test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_BUNDLE/Contents/Info.plist")" = "dev.mix.desktop"
+if [ -n "$EXPECTED_VERSION" ]; then
+  test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_BUNDLE/Contents/Info.plist")" = "$EXPECTED_VERSION"
+  test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_BUNDLE/Contents/Info.plist")" = "$EXPECTED_VERSION"
+fi
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 sh "$PROJECT_DIR/scripts/verify-macos-architecture.sh" "$APP_BUNDLE" "$EXPECTED_ARCH"
 

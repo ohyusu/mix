@@ -67,8 +67,92 @@ env:
   CARGO_TARGET_DIR: ${{ github.workspace }}/target
 
 jobs:
+  verify-assets:
+    name: Reverify ${{ matrix.machine }} release assets
+    runs-on: ${{ matrix.runner }}
+    env:
+      MIX_TOOL_ROOT: ${{ github.workspace }}/.tools
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            machine: arm64
+            artifact_arch: aarch64
+          - runner: macos-15-intel
+            machine: x86_64
+            artifact_arch: x86_64
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.tag }}
+      - name: Download the exact draft assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          case "$RELEASE_TAG" in
+            v[0-9]*) ;;
+            *) echo "release tag must start with v and a numeric version" >&2; exit 2 ;;
+          esac
+          mkdir release-artifacts
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir release-artifacts
+      - name: Verify build attestations for every draft asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for artifact in release-artifacts/*; do
+            test -f "$artifact"
+            gh attestation verify "$artifact" --repo "$GITHUB_REPOSITORY"
+          done
+      - name: Bootstrap pinned Rust verification tool
+        env:
+          MIX_BUILD_ARCH: ${{ matrix.machine }}
+        run: |
+          sh apps/macos/scripts/bootstrap-rust.sh
+          export RUSTUP_HOME="$GITHUB_WORKSPACE/.tools/rustup"
+          export CARGO_HOME="$GITHUB_WORKSPACE/.tools/cargo"
+          export RUSTUP_TOOLCHAIN=1.98.0
+          "$CARGO_HOME/bin/cargo" build --locked --release --package mix-release
+      - name: Verify exact platform artifacts
+        env:
+          MIX_UPDATER_PUBKEY: ${{ vars.MIX_UPDATER_SIGNING_PUBLIC_KEY || vars.MIX_UPDATER_PUBLIC_KEY }}
+          VERSION: ${{ inputs.tag }}
+        run: |
+          version="${VERSION#v}"
+          sh scripts/verify-macos-artifact.sh \
+            "release-artifacts/mix_${version}_${{ matrix.artifact_arch }}.dmg" \
+            "${{ matrix.machine }}" release "$version"
+          sh scripts/verify-macos-cli-installer.sh \
+            "release-artifacts/mix_${version}_cli_${{ matrix.artifact_arch }}.pkg" \
+            "${{ matrix.machine }}" release "$version"
+          sh scripts/verify-macos-update-artifact.sh \
+            "release-artifacts/mix_${version}_${{ matrix.artifact_arch }}.app.tar.gz" \
+            "release-artifacts/mix_${version}_${{ matrix.artifact_arch }}.app.tar.gz.sig" \
+            "${{ matrix.machine }}" release "$version"
+      - name: Verify downloaded asset set and checksums
+        env:
+          VERSION: ${{ inputs.tag }}
+        run: |
+          version="${VERSION#v}"
+          acceptance=()
+          if [[ -f release-artifacts/RELEASE-ACCEPTANCE.json ]]; then
+            acceptance=(--accepted)
+          fi
+          RUSTUP_HOME="$GITHUB_WORKSPACE/.tools/rustup" \
+            CARGO_HOME="$GITHUB_WORKSPACE/.tools/cargo" \
+            RUSTUP_TOOLCHAIN=1.98.0 \
+            "$GITHUB_WORKSPACE/.tools/cargo/bin/cargo" run --quiet --locked \
+            --package mix-release -- readiness verify \
+            --version "$version" --artifacts release-artifacts "${acceptance[@]}"
+
   publish:
     name: Verify acceptance and publish
+    needs: verify-assets
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -79,6 +163,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           ref: ${{ inputs.tag }}
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
@@ -93,8 +178,8 @@ jobs:
         run: |
           cargo +1.98.0 install cargo-audit --version 0.22.2 --locked
           cargo +1.98.0 audit --file Cargo.lock
-          npm ci --prefix apps/macos
-          npm audit --prefix apps/macos --audit-level=high
+          npm ci --prefix apps/macos --registry=https://registry.npmjs.org
+          npm audit --prefix apps/macos --registry=https://registry.npmjs.org --audit-level=high
       - id: release
         name: Verify immutable release identity
         shell: bash
@@ -103,6 +188,8 @@ jobs:
         run: |
           version=$(target/release/mix-release meta version)
           target/release/mix-release meta check-tag "$RELEASE_TAG"
+          git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"
+          test "$(git rev-parse HEAD)" = "$(git rev-list -n 1 "$RELEASE_TAG")"
           git tag --points-at HEAD | grep -Fqx "$RELEASE_TAG"
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - id: draft

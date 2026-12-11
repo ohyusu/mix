@@ -5,6 +5,7 @@ SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 DMG_PATH=${1:?DMG path is required}
 EXPECTED_ARCH=${2:?expected architecture is required: arm64 or x86_64}
 SIGNING_MODE=${3:-local}
+EXPECTED_VERSION=${4:-}
 
 case "$EXPECTED_ARCH" in
   arm64|x86_64) ;;
@@ -14,6 +15,11 @@ case "$SIGNING_MODE" in
   local|release) ;;
   *) echo "signing mode must be local or release" >&2; exit 2 ;;
 esac
+if [ -n "$EXPECTED_VERSION" ]; then
+  case "$EXPECTED_VERSION" in
+    ''|*[!0-9A-Za-z.+-]*) echo "invalid expected version: $EXPECTED_VERSION" >&2; exit 2 ;;
+  esac
+fi
 
 DMG_PATH=$(CDPATH='' cd -- "$(dirname -- "$DMG_PATH")" && pwd)/$(basename "$DMG_PATH")
 hdiutil verify "$DMG_PATH"
@@ -30,6 +36,11 @@ APP_BUNDLE="$MOUNT_PATH/mix.app"
 test -d "$APP_BUNDLE"
 test "$(/usr/bin/readlink "$MOUNT_PATH/Applications")" = /Applications
 test -f "$APP_BUNDLE/Contents/Resources/icon.icns"
+test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_BUNDLE/Contents/Info.plist")" = "dev.mix.desktop"
+if [ -n "$EXPECTED_VERSION" ]; then
+  test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_BUNDLE/Contents/Info.plist")" = "$EXPECTED_VERSION"
+  test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_BUNDLE/Contents/Info.plist")" = "$EXPECTED_VERSION"
+fi
 LICENSE_EVIDENCE="$APP_BUNDLE/Contents/Resources/THIRD-PARTY-LICENSES.html"
 test -s "$LICENSE_EVIDENCE"
 grep -F "Mix third-party licenses" "$LICENSE_EVIDENCE" >/dev/null
