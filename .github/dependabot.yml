@@ -1,20 +1,56 @@
 version: 2
 updates:
+  # Routine updates are grouped; security updates remain independent of this cadence.
   - package-ecosystem: npm
     directory: /apps/macos
     schedule:
-      interval: weekly
+      interval: monthly
+    cooldown:
+      default-days: 14
+    open-pull-requests-limit: 2
+    allow:
+      - dependency-type: direct
+        update-types: ["version-update:semver-minor", "version-update:semver-patch"]
     groups:
-      frontend:
+      frontend-runtime:
+        dependency-type: production
         patterns: ["*"]
+        update-types: ["minor", "patch"]
+      frontend-development:
+        dependency-type: development
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+
   - package-ecosystem: cargo
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
+    cooldown:
+      default-days: 14
+    open-pull-requests-limit: 2
+    allow:
+      - dependency-type: direct
+        update-types: ["version-update:semver-minor", "version-update:semver-patch"]
     groups:
-      rust:
+      tauri:
+        patterns: ["tauri*"]
+        update-types: ["minor", "patch"]
+      rust-libraries:
         patterns: ["*"]
+        exclude-patterns: ["tauri*"]
+        update-types: ["minor", "patch"]
+
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
+    cooldown:
+      default-days: 14
+    open-pull-requests-limit: 1
+    allow:
+      - dependency-type: direct
+        update-types: ["version-update:semver-minor", "version-update:semver-patch"]
+    groups:
+      actions-minor-and-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
