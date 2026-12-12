@@ -127,7 +127,7 @@ jobs:
       - name: Run native client compatibility probes
         shell: bash
         run: |
-          clients="$RUNNER_TEMP/mix-test-clients"
+          clients=$(mktemp -d "$RUNNER_TEMP/mix-test-clients.XXXXXX")
           npm install --prefix "$clients" --registry=https://registry.npmjs.org \
             --ignore-scripts --no-audit --no-fund --package-lock-only \
             @openai/codex@0.174.0-alpha.17 @anthropic-ai/claude-code@2.1.89
