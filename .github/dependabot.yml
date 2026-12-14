@@ -1,44 +1,33 @@
 version: 2
-updates:
-  # Routine updates are grouped; security updates remain independent of this cadence.
-  - package-ecosystem: npm
-    directory: /apps/macos
+multi-ecosystem-groups:
+  desktop:
     schedule:
       interval: monthly
+
+updates:
+  # Tauri's npm APIs and Rust crates must be upgraded together.
+  # Security updates remain independent of the routine version-update cadence.
+  - package-ecosystem: npm
+    directory: /apps/macos
+    multi-ecosystem-group: desktop
+    patterns: ["*"]
     cooldown:
       default-days: 14
-    open-pull-requests-limit: 2
+    open-pull-requests-limit: 1
     allow:
       - dependency-type: direct
         update-types: ["version-update:semver-minor", "version-update:semver-patch"]
-    groups:
-      frontend-runtime:
-        dependency-type: production
-        patterns: ["*"]
-        update-types: ["minor", "patch"]
-      frontend-development:
-        dependency-type: development
-        patterns: ["*"]
-        update-types: ["minor", "patch"]
 
   - package-ecosystem: cargo
     directory: /
-    schedule:
-      interval: monthly
+    multi-ecosystem-group: desktop
+    patterns: ["*"]
     cooldown:
       default-days: 14
-    open-pull-requests-limit: 2
+    open-pull-requests-limit: 1
     allow:
       - dependency-type: direct
         update-types: ["version-update:semver-minor", "version-update:semver-patch"]
-    groups:
-      tauri:
-        patterns: ["tauri*"]
-        update-types: ["minor", "patch"]
-      rust-libraries:
-        patterns: ["*"]
-        exclude-patterns: ["tauri*"]
-        update-types: ["minor", "patch"]
 
   - package-ecosystem: github-actions
     directory: /

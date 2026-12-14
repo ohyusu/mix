@@ -29,6 +29,8 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: apps/macos/package-lock.json
+      - name: Verify Tauri npm and Cargo versions
+        run: node ../../scripts/check-tauri-versions.mjs
       - run: npm ci --registry=https://registry.npmjs.org
       - run: npm test
       - run: npm run build
@@ -47,6 +49,7 @@ jobs:
 
   rust:
     name: Rust ${{ matrix.machine }}
+    needs: web-ui
     runs-on: ${{ matrix.runner }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
