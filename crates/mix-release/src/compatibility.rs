@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 const MAX_REQUEST_HEADER_BYTES: usize = 64 * 1024;
 const MAX_CLAUDE_STATUS_BYTES: u64 = 64 * 1024;
+const MAX_PROBE_CONNECTIONS: usize = 8;
+const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -342,59 +344,132 @@ fn wait_for_request(
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
     let deadline = Instant::now() + timeout;
+    let mut pending: Vec<(TcpStream, Vec<u8>)> = Vec::new();
     loop {
+        if Instant::now() >= deadline {
+            return Err("Codex did not send complete request headers before timeout".into());
+        }
         match listener.accept() {
-            Ok((mut stream, peer)) => {
+            Ok((stream, peer)) => {
                 if !peer.ip().is_loopback() {
                     return Err("probe server accepted a non-loopback peer".into());
                 }
-                return read_request(&mut stream);
+                if pending.len() >= MAX_PROBE_CONNECTIONS {
+                    return Err("Codex probe opened too many pending connections".into());
+                }
+                // Accepted sockets inherit nonblocking mode on some platforms.
+                stream
+                    .set_nonblocking(true)
+                    .map_err(|error| format!("cannot configure probe connection: {error}"))?;
+                pending.push((stream, Vec::new()));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) => {}
             Err(error) => return Err(format!("cannot accept probe request: {error}")),
+        }
+        let mut index = 0;
+        while index < pending.len() {
+            let (stream, request) = &mut pending[index];
+            match read_request(stream, request)? {
+                RequestProgress::Pending => index += 1,
+                RequestProgress::Closed => {
+                    pending.remove(index);
+                }
+                RequestProgress::Complete => {
+                    let (mut stream, request) = pending.remove(index);
+                    finish_request(&mut stream, deadline)?;
+                    return Ok(request);
+                }
+            }
         }
         if let Some(status) = child
             .try_wait()
             .map_err(|error| format!("cannot inspect Codex probe: {error}"))?
         {
             return Err(format!(
-                "Codex exited before contacting the custom Provider: {status}"
+                "Codex exited before sending a complete custom Provider request: {status}"
             ));
         }
-        if Instant::now() >= deadline {
-            return Err("Codex did not contact the custom Provider before timeout".into());
-        }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(PROBE_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
     }
 }
 
-fn read_request(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .map_err(|error| format!("cannot configure probe connection: {error}"))?;
-    let mut request = Vec::new();
+#[derive(Debug, PartialEq, Eq)]
+enum RequestProgress {
+    Pending,
+    Closed,
+    Complete,
+}
+
+fn read_request(stream: &mut TcpStream, request: &mut Vec<u8>) -> Result<RequestProgress, String> {
     let mut chunk = [0_u8; 4096];
-    while !request.windows(4).any(|value| value == b"\r\n\r\n") {
-        let read = stream
-            .read(&mut chunk)
-            .map_err(|error| format!("cannot read probe request: {error}"))?;
-        if read == 0 {
-            break;
+    match stream.read(&mut chunk) {
+        Ok(0) => Ok(RequestProgress::Closed),
+        Ok(read) => {
+            request.extend_from_slice(&chunk[..read]);
+            let header_end = request
+                .windows(4)
+                .position(|value| value == b"\r\n\r\n")
+                .map(|position| position + 4);
+            if header_end.unwrap_or(request.len()) > MAX_REQUEST_HEADER_BYTES {
+                return Err("Codex probe request headers are too large".into());
+            }
+            if let Some(header_end) = header_end {
+                request.truncate(header_end);
+                Ok(RequestProgress::Complete)
+            } else {
+                Ok(RequestProgress::Pending)
+            }
         }
-        request.extend_from_slice(&chunk[..read]);
-        if request.len() > MAX_REQUEST_HEADER_BYTES {
-            return Err("Codex probe request headers are too large".into());
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(RequestProgress::Pending)
         }
+        Err(error) => Err(format!("cannot read probe request: {error}")),
     }
+}
+
+fn finish_request(stream: &mut TcpStream, deadline: Instant) -> Result<(), String> {
     let body = b"{\"error\":{\"message\":\"isolated probe stop\",\"type\":\"probe\"}}";
-    write!(
-        stream,
+    let mut response = format!(
         "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )
-    .and_then(|_| stream.write_all(body))
-        .map_err(|error| format!("cannot finish probe request: {error}"))?;
-    Ok(request)
+    .into_bytes();
+    response.extend_from_slice(body);
+    let mut written = 0;
+    while written < response.len() {
+        if Instant::now() >= deadline {
+            return Err("cannot finish probe request before timeout".into());
+        }
+        match stream.write(&response[written..]) {
+            Ok(0) => return Err("probe connection closed before the response was written".into()),
+            Ok(count) => written += count,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                thread::sleep(
+                    PROBE_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            Err(error) => return Err(format!("cannot finish probe request: {error}")),
+        }
+    }
+    Ok(())
 }
 
 fn stop_child(child: &mut Child) {
@@ -542,6 +617,142 @@ exit 1
         let error = claude_config_dir(&claude, Duration::from_secs(2)).unwrap_err();
 
         assert!(error.contains("changed HOME state"));
+    }
+
+    #[cfg(unix)]
+    fn idle_probe_child() -> (TempDir, Child) {
+        let home = tempfile::tempdir().unwrap();
+        let child = probe_command(Path::new("/bin/sleep"), home.path())
+            .arg("5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        (home, child)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_observes_request_after_an_idle_connection() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let _idle = TcpStream::connect(address).unwrap();
+        let mut abandoned = TcpStream::connect(address).unwrap();
+        abandoned
+            .write_all(b"POST /v1/responses HTTP/1.1\r\n")
+            .unwrap();
+        drop(abandoned);
+        let mut client = TcpStream::connect(address).unwrap();
+        let headers = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer synthetic\r\nContent-Length: 0\r\n\r\n"
+        );
+        client.write_all(headers.as_bytes()).unwrap();
+        let (_home, mut child) = idle_probe_child();
+
+        let request = wait_for_request(&listener, &mut child, Duration::from_secs(2));
+        stop_child(&mut child);
+
+        let request = request.expect("an idle connection must not hide the actual request");
+        assert_eq!(request, headers.as_bytes());
+        let observed = parse_request(&request).unwrap();
+        assert_eq!(observed.path, "/v1/responses");
+        assert_eq!(observed.authorization, "Bearer synthetic");
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+    }
+
+    #[test]
+    fn request_reader_preserves_fragmented_headers_without_counting_the_body() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let mut request = Vec::new();
+        assert_eq!(
+            read_request(&mut stream, &mut request).unwrap(),
+            RequestProgress::Pending
+        );
+
+        let headers = b"POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer synthetic\r\nContent-Length: 4\r\n\r\n";
+        let split = headers.len() - 3;
+        client.write_all(&headers[..split]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while request.len() < split {
+            assert!(
+                Instant::now() < deadline,
+                "first header fragment did not arrive"
+            );
+            assert_eq!(
+                read_request(&mut stream, &mut request).unwrap(),
+                RequestProgress::Pending
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        let mut remainder = headers[split..].to_vec();
+        remainder.extend_from_slice(b"body");
+        client.write_all(&remainder).unwrap();
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "remaining headers did not arrive"
+            );
+            if read_request(&mut stream, &mut request).unwrap() == RequestProgress::Complete {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        assert_eq!(request, headers);
+        assert_eq!(
+            parse_request(&request).unwrap().authorization,
+            "Bearer synthetic"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_keeps_one_deadline_while_a_connection_is_idle() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let _idle = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_home, mut child) = idle_probe_child();
+        let timeout = Duration::from_millis(40);
+        let started = Instant::now();
+
+        let result = wait_for_request(&listener, &mut child, timeout);
+        stop_child(&mut child);
+
+        assert_eq!(
+            result.unwrap_err(),
+            "Codex did not send complete request headers before timeout"
+        );
+        assert!(started.elapsed() >= timeout);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_returns_the_first_complete_request_for_validation() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut first = TcpStream::connect(address).unwrap();
+        first
+            .write_all(b"POST /unexpected HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer synthetic\r\n\r\n")
+            .unwrap();
+        let mut second = TcpStream::connect(address).unwrap();
+        second
+            .write_all(b"POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer synthetic\r\n\r\n")
+            .unwrap();
+        let (_home, mut child) = idle_probe_child();
+
+        let request = wait_for_request(&listener, &mut child, Duration::from_secs(2));
+        stop_child(&mut child);
+
+        let observed = parse_request(&request.unwrap()).unwrap();
+        assert_eq!(observed.path, "/unexpected");
     }
 
     #[test]
