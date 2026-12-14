@@ -413,8 +413,7 @@ fn setup_tray(app: &AppHandle) -> Result<(), String> {
     TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
         .tooltip("mix · Starting…")
-        .icon(tray_template_icon()?)
-        .icon_as_template(true)
+        .icon_templated(tray_template_icon()?)
         .on_menu_event(|app, event| handle_tray_menu_event(app, &event.id().0))
         .build(app)
         .map_err(|error| error.to_string())?;

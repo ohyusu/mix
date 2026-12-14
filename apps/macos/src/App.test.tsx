@@ -463,8 +463,8 @@ describe("Mix product shell", () => {
     expect(screen.getByText("Archived Straße customer migration")).toBeTruthy();
 
     const search = screen.getByRole("textbox", { name: "搜索标题、项目、账号或路径" });
-    await user.clear(search);
-    await user.type(search, "Archived STRASSE customer");
+    await user.click(search);
+    await user.paste("Archived STRASSE customer");
     await waitFor(() => expect(mocks.request.mock.calls.some(([path]) => String(path).includes("query=Archived%20STRASSE%20customer"))).toBe(true));
     expect(await screen.findByText("已加载 1 个会话")).toBeTruthy();
     expect(screen.getByText("Archived Straße customer migration")).toBeTruthy();
